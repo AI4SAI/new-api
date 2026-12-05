@@ -30,9 +30,9 @@ func TestManagedModelAdmissionUsesLocalProjectionAndFreezesRequestFacts(t *testi
 	t.Setenv("MODEL_BILLING_ADMISSION_KEY_FILE", "/no-admission-credential-required")
 	require.NoError(t, ValidateManagedModelConfig())
 	started := time.Now().Add(-2 * time.Second)
-	request := func() *gin.Context {
+	request := func(path string) *gin.Context {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
-		c.Request = httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"prompt":"private"}`))
+		c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"prompt":"private"}`))
 		c.Set("id", 7)
 		c.Set("token_id", 43)
 		c.Set("model_billing_context_ref", "11111111-1111-4111-8111-111111111111")
@@ -42,33 +42,38 @@ func TestManagedModelAdmissionUsesLocalProjectionAndFreezesRequestFacts(t *testi
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, started)
 		return c
 	}
-	c := request()
-	require.Nil(t, AdmitManagedModel(c, "test-model", "request"))
-	assert.Equal(t, "7", c.GetString("model_billing_policy_epoch"))
-	assert.Equal(t, started.Unix(), c.GetInt64("model_billing_request_started_at"))
-	c.Set("model_policy_epoch", "8")
-	common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
-	require.Nil(t, AdmitManagedModel(c, "test-model", "request"))
-	assert.Equal(t, "7", c.GetString("model_billing_policy_epoch"))
-	assert.Equal(t, started.Unix(), c.GetInt64("model_billing_request_started_at"))
-
-	expired := request()
-	expired.Set("model_execution_until", time.Now().Add(-time.Second).Unix())
-	denied := AdmitManagedModel(expired, "test-model", "request")
-	require.NotNil(t, denied)
-	assert.Equal(t, http.StatusForbidden, denied.StatusCode)
-	missing := request()
-	missing.Set("model_execution_revision", int64(0))
-	require.Equal(t, http.StatusServiceUnavailable, AdmitManagedModel(missing, "test-model", "request").StatusCode)
 	for _, path := range []string{"/v1/responses", "/v1/messages"} {
-		missing = request()
-		missing.Request.URL.Path = path
-		missing.Set("model_billing_context_ref", "")
-		require.Equal(t, http.StatusServiceUnavailable, AdmitManagedModel(missing, "test-model", "request").StatusCode, path)
+		t.Run(strings.TrimPrefix(path, "/v1/"), func(t *testing.T) {
+			c := request(path)
+			require.Nil(t, AdmitManagedModel(c, "test-model", "request"))
+			assert.Equal(t, "7", c.GetString("model_billing_policy_epoch"))
+			assert.Equal(t, started.Unix(), c.GetInt64("model_billing_request_started_at"))
+			c.Set("model_policy_epoch", "8")
+			common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
+			require.Nil(t, AdmitManagedModel(c, "test-model", "request"))
+			assert.Equal(t, "7", c.GetString("model_billing_policy_epoch"))
+			assert.Equal(t, started.Unix(), c.GetInt64("model_billing_request_started_at"))
+
+			expired := request(path)
+			expired.Set("model_execution_until", time.Now().Add(-time.Second).Unix())
+			denied := AdmitManagedModel(expired, "test-model", "request")
+			require.NotNil(t, denied)
+			assert.Equal(t, http.StatusForbidden, denied.StatusCode)
+
+			missing := request(path)
+			missing.Set("model_execution_revision", int64(0))
+			denied = AdmitManagedModel(missing, "test-model", "request")
+			require.NotNil(t, denied)
+			assert.Equal(t, http.StatusServiceUnavailable, denied.StatusCode)
+
+			missing = request(path)
+			missing.Set("model_billing_context_ref", "")
+			denied = AdmitManagedModel(missing, "test-model", "request")
+			require.NotNil(t, denied)
+			assert.Equal(t, http.StatusServiceUnavailable, denied.StatusCode)
+		})
 	}
-	unsupported := request()
-	unsupported.Request.URL.Path = "/v1/embeddings"
-	denied = AdmitManagedModel(unsupported, "test-model", "request")
+	denied := AdmitManagedModel(request("/v1/embeddings"), "test-model", "request")
 	require.NotNil(t, denied)
 	assert.Equal(t, http.StatusBadRequest, denied.StatusCode)
 	assert.True(t, types.IsSkipRetryError(denied))
