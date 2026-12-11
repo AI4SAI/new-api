@@ -51,6 +51,10 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 	if info.RelayMode == constant.RelayModeResponses {
 		info.VendorToolUsage = xaiResponsesToolUsage
+		info.HostedToolPriceKeys = map[string][]string{
+			dto.BuildInToolWebSearch: {dto.BuildInToolWebSearch},
+			"x_search":               {xSearchPostPriceKey, xSearchProfilePriceKey},
+		}
 	}
 }
 

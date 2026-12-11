@@ -69,6 +69,7 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 	info.WebFetchBillingKey = FetchToolPriceKey
 	if info.RelayMode == constant.RelayModeResponses {
 		info.VendorToolUsage = responsesToolUsage
+		info.HostedToolPriceKeys = map[string][]string{dto.BuildInToolWebSearch: {SearchToolPriceKey, FetchToolPriceKey}}
 	}
 }
 

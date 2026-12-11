@@ -72,18 +72,22 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 }
 
 func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
+	searchPrice := aliSearchTurboKey
 	if info.RelayMode == constant.RelayModeResponses {
 		info.VendorToolUsage = aliResponsesToolUsage
+		searchPrice = aliSearchAgentKey
 	}
 	if info.RelayFormat == types.RelayFormatClaude {
 		if supportsAliAnthropicMessages(info.UpstreamModelName) {
 			info.WebSearchBillingKey = aliSearchAgentKey
+			searchPrice = aliSearchAgentKey
 		} else {
 			// Claude clients on models outside the Anthropic-compatible list
 			// are converted to compatible-mode Chat.
 			info.ConvOptions().WebSearch = encodeWebSearch(info)
 		}
 	}
+	info.HostedToolPriceKeys = map[string][]string{dto.BuildInToolWebSearch: {searchPrice}}
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {

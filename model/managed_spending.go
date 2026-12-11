@@ -20,21 +20,26 @@ type ManagedSpendingTarget struct {
 
 type ManagedSpendingProjection struct {
 	ManagedSpendingTarget
-	Revision      int64  `json:"revision"`
-	CeilingQuota  *int64 `json:"ceiling_quota"`
-	UsedQuota     int64  `json:"used_quota"`
-	InFlightQuota int64  `json:"in_flight_quota"`
-	TokenStatus   int    `json:"token_status"`
-	retired       bool
+	Revision         int64  `json:"revision"`
+	CeilingQuota     *int64 `json:"ceiling_quota"`
+	UsedQuota        int64  `json:"used_quota"`
+	InFlightQuota    int64  `json:"in_flight_quota"`
+	MeteringRevision int64  `json:"metering_revision"`
+	TokenStatus      int    `json:"token_status"`
+	retired          bool
+}
+
+func (target ManagedSpendingTarget) valid() bool {
+	ref, err := uuid.Parse(target.BillingContextRef)
+	return err == nil && ref.String() == target.BillingContextRef && target.UserID > 0 && target.TokenID > 0
 }
 
 func (target ManagedSpendingTarget) read(tx *gorm.DB) (*ManagedSpendingProjection, error) {
-	ref, err := uuid.Parse(target.BillingContextRef)
-	if err != nil || ref.String() != target.BillingContextRef || target.UserID <= 0 || target.TokenID <= 0 {
+	if !target.valid() {
 		return nil, ErrModelExecutionInvalid
 	}
 	var token Token
-	if err := tx.Unscoped().Select("billing_context_ref", "status", "deleted_at", "spending_revision", "spending_ceiling", "spending_used", "spending_in_flight").
+	if err := tx.Unscoped().Select("billing_context_ref", "status", "deleted_at", "spending_revision", "spending_ceiling", "spending_used", "spending_in_flight", "spending_metering_revision").
 		Where("id = ? AND user_id = ? AND billing_context_ref = ?", target.TokenID, target.UserID, target.BillingContextRef).
 		Take(&token).Error; err != nil {
 		return nil, err
@@ -48,7 +53,7 @@ func (target ManagedSpendingTarget) read(tx *gorm.DB) (*ManagedSpendingProjectio
 		token.Status = common.TokenStatusDisabled
 	}
 	return &ManagedSpendingProjection{ManagedSpendingTarget: target, Revision: token.SpendingRevision, CeilingQuota: token.SpendingCeiling,
-		UsedQuota: token.SpendingUsed, InFlightQuota: token.SpendingInFlight, TokenStatus: token.Status, retired: token.DeletedAt.Valid}, nil
+		UsedQuota: token.SpendingUsed, InFlightQuota: token.SpendingInFlight, MeteringRevision: token.SpendingMeteringRevision, TokenStatus: token.Status, retired: token.DeletedAt.Valid}, nil
 }
 
 func (target ManagedSpendingTarget) Read() (*ManagedSpendingProjection, error) {
@@ -93,53 +98,4 @@ func (target ManagedSpendingTarget) Apply(expected, revision int64, ceiling *int
 		return nil
 	})
 	return projection, err
-}
-
-// ReserveManagedSpending is used only on managed wallet requests. Checking even
-// revision zero under the token lock orders admission against first activation.
-func ReserveManagedSpending(tokenID, amount int) (tracked bool, err error) {
-	if tokenID <= 0 || amount < 0 || amount > common.MaxWalletQuota {
-		return false, ErrModelExecutionInvalid
-	}
-	err = DB.Transaction(func(tx *gorm.DB) error {
-		var token Token
-		if err := lockForUpdate(tx).Select("spending_revision", "spending_ceiling", "spending_used", "spending_in_flight").
-			Where("id = ? AND billing_context_ref IS NOT NULL", tokenID).Take(&token).Error; err != nil {
-			return err
-		}
-		if token.SpendingRevision == 0 {
-			return nil
-		}
-		tracked = true
-		if token.SpendingCeiling != nil && (amount == 0 || int64(amount) > *token.SpendingCeiling-token.SpendingUsed-token.SpendingInFlight) {
-			return ErrManagedSpendingLimit
-		}
-		if amount == 0 {
-			return nil
-		}
-		return tx.Model(&Token{}).Where("id = ?", tokenID).
-			UpdateColumn("spending_in_flight", gorm.Expr("spending_in_flight + ?", amount)).Error
-	})
-	return tracked && err == nil, err
-}
-
-// Settlement records the actual charge, including a request whose final cost
-// exceeds its quote, and releases its reservation in the same statement.
-func SettleManagedSpending(tokenID, reserved, charged int) error {
-	if tokenID <= 0 || reserved < 0 || charged < 0 {
-		return ErrModelExecutionInvalid
-	}
-	if reserved == 0 && charged == 0 {
-		return nil
-	}
-	result := DB.Unscoped().Model(&Token{}).Where("id = ? AND spending_revision > 0 AND spending_in_flight >= ?", tokenID, reserved).
-		Updates(map[string]any{"spending_in_flight": gorm.Expr("spending_in_flight - ?", reserved),
-			"spending_used": gorm.Expr("spending_used + ?", charged)})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected != 1 {
-		return ErrModelExecutionConflict
-	}
-	return nil
 }

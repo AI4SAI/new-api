@@ -17,6 +17,9 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -32,7 +35,7 @@ func TestManagedSpendingControlsExistingAndReplacementKeysAtRelay(t *testing.T) 
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"id":"completion","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5}}`)
 	}
-	require.NoError(t, model.DB.AutoMigrate(&model.ExternalIdentityClaim{}, &model.UserAccessToken{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.ExternalIdentityClaim{}, &model.UserAccessToken{}, &model.ManagedSpendingRequest{}))
 	require.NoError(t, model.LOG_DB.AutoMigrate(&model.AuditLog{}))
 	suffix := common.GetUUID()[:16]
 	payer := model.User{Username: "spending-owner-" + suffix, AffCode: "o-" + suffix, Role: common.RoleCommonUser,
@@ -165,4 +168,73 @@ func TestManagedSpendingControlsExistingAndReplacementKeysAtRelay(t *testing.T) 
 	apply(replacement, 1, 2, 1000, provisionKey, http.StatusOK)
 	relay(replacement, http.StatusOK, 4)
 	relay(unrelated, http.StatusOK, 5)
+
+	t.Run("free model and priced tool", func(t *testing.T) {
+		previousPrices := ratio_setting.ModelPrice2JSONString()
+		t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices)) })
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"billing_setting.billing_mode": `{"ws-billing":"ratio"}`}))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"ws-billing":0}`))
+		operation_setting.SetToolPriceForTest("lookup_reference", 2) // 1,000 quota units per call
+		t.Cleanup(func() { operation_setting.DeleteToolPriceForTest("lookup_reference") })
+		token := newKey("tool-reader")
+		require.NoError(t, token.ConfirmBillingContext(firstSubject))
+		apply(token, 0, 1, 0, provisionKey, http.StatusOK)
+		var toolCalls atomic.Int32
+		previousUpstream := fixture.httpUpstream
+		t.Cleanup(func() { fixture.httpUpstream = previousUpstream })
+		fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+			var body struct{ Tools []struct{ Type string } }
+			if err := common.DecodeJson(r.Body, &body); err != nil {
+				http.Error(w, "invalid upstream request", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			toolCalls.Add(1)
+			if len(body.Tools) == 0 {
+				_, _ = io.WriteString(w, `{"id":"completion","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"ready"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"id":"completion","object":"chat.completion","choices":[{"message":{"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":"lookup_reference","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5}}`)
+		}
+		const withTool = `{"model":"ws-billing","messages":[{"role":"user","content":"Find a reference"}],"tools":[{"type":"function","function":{"name":"lookup_reference","parameters":{"type":"object"}}}]}`
+		infer := func(body string, status int, reached int32) {
+			t.Helper()
+			resp := call(http.MethodPost, "/v1/chat/completions", body, "sk-"+token.Key, "")
+			require.Equal(t, status, resp.Code, resp.Body.String())
+			require.Equal(t, reached, toolCalls.Load())
+		}
+		infer(`{"model":"ws-billing","messages":[{"role":"user","content":"hello"}]}`, http.StatusOK, 1)
+		infer(withTool, http.StatusForbidden, 1)
+		apply(token, 1, 2, 999, provisionKey, http.StatusOK)
+		infer(withTool, http.StatusForbidden, 1)
+		apply(token, 2, 3, 1000, provisionKey, http.StatusOK)
+		infer(withTool, http.StatusOK, 2)
+		assert.EqualValues(t, 1000, read(token).UsedQuota)
+		infer(withTool, http.StatusForbidden, 2)
+
+		require.NoError(t, model.DB.AutoMigrate(&model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}))
+		plan := model.SubscriptionPlan{Title: "tool allowance", TotalAmount: 2000, QuotaResetPeriod: model.SubscriptionResetNever}
+		require.NoError(t, model.DB.Create(&plan).Error)
+		sub := model.UserSubscription{UserId: ownerID, PlanId: plan.Id, Status: "active", AmountTotal: 2000,
+			StartTime: time.Now().Unix(), EndTime: time.Now().Add(time.Hour).Unix()}
+		require.NoError(t, model.DB.Create(&sub).Error)
+		t.Cleanup(func() {
+			require.NoError(t, model.DB.Where("user_id = ?", ownerID).Delete(&model.SubscriptionPreConsumeRecord{}).Error)
+			require.NoError(t, model.DB.Delete(&sub).Error)
+			require.NoError(t, model.DB.Delete(&plan).Error)
+			model.InvalidateSubscriptionPlanCache(plan.Id)
+		})
+		preference := payer.GetSetting()
+		preference.BillingPreference = "subscription_only"
+		require.NoError(t, model.UpdateUserSetting(ownerID, preference))
+		balance, err := model.GetUserQuota(ownerID, true)
+		require.NoError(t, err)
+		infer(withTool, http.StatusOK, 3)
+		after, err := model.GetUserQuota(ownerID, true)
+		require.NoError(t, err)
+		assert.Equal(t, balance, after)
+		require.NoError(t, model.DB.First(&sub, sub.Id).Error)
+		assert.EqualValues(t, 1000, sub.AmountUsed)
+		assert.EqualValues(t, 1000, read(token).UsedQuota)
+	})
 }

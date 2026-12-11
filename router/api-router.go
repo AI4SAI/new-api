@@ -288,6 +288,8 @@ func SetApiRouter(router *gin.Engine) {
 		spendingRoute := apiRouter.Group("/token/managed-spending", middleware.AdminAuth(), middleware.DisableCache())
 		spendingRoute.GET("", controller.GetManagedSpending)
 		spendingRoute.PUT("", controller.PutManagedSpending)
+		spendingRoute.GET("/requests", controller.GetManagedSpendingRequests)
+		spendingRoute.PUT("/requests", controller.ReconcileManagedSpendingRequest)
 		tokenRoute := apiRouter.Group("/token")
 		tokenRoute.Use(middleware.UserAuth())
 		tokenRoute.Use(middleware.TokenOperationAudit())

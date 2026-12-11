@@ -703,6 +703,26 @@ func TestAzureHostedWebSearch(t *testing.T) {
 		constant.StreamingTimeout = oldTimeout
 	})
 
+	t.Run("admission follows the Bing price", func(t *testing.T) {
+		const modelName = "hosted-search-price-test"
+		operation_setting.SetToolPriceForTest("web_search:"+modelName, 0)
+		operation_setting.SetToolPriceForTest(azureWebSearchPriceKey+":"+modelName, 2)
+		t.Cleanup(func() {
+			operation_setting.DeleteToolPriceForTest("web_search:" + modelName)
+			operation_setting.DeleteToolPriceForTest(azureWebSearchPriceKey + ":" + modelName)
+		})
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		info := &relaycommon.RelayInfo{
+			Request:         &dto.OpenAIResponsesRequest{Tools: common.RawMessage(`[{"type":"web_search"}]`)},
+			OriginModelName: modelName, RelayMode: relayconstant.RelayModeResponses,
+			ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeAzure, UpstreamModelName: modelName},
+		}
+		info.PriceData.GroupRatioInfo.GroupRatio = 1
+		(&Adaptor{}).Init(info)
+		assert.Equal(t, common.QuotaFromFloat(0.002*common.QuotaPerUnit), service.EstimateTextRequestQuota(c, info, 0))
+		assert.Nil(t, info.ResponsesUsageInfo, "quoting must not claim any tool actually ran")
+	})
+
 	t.Run("Claude to Chat", func(t *testing.T) {
 		const body = `{"model":"gpt-5.1","max_tokens":64,"messages":[{"role":"user","content":"Weather?"}],"tools":[{"type":"web_search_20250305","name":"web_search"}]}`
 		for _, channelType := range []int{constant.ChannelTypeAzure, constant.ChannelTypeXinference, constant.ChannelTypeOpenAI} {

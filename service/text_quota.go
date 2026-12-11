@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"math"
 	"sort"
 	"strings"
@@ -147,6 +148,97 @@ func mergeToolSurchargeItems(items []ToolSurchargeItem) []ToolSurchargeItem {
 		merged = append(merged, item)
 	}
 	return merged
+}
+
+// EstimateTextRequestQuota reserves one possible call per priced tool in
+// addition to the model estimate. Responses, Chat and Messages use the same
+// native tool prices and actual-use counter rules. Declarations do not become
+// settled usage: upstream call counts still replace this estimate.
+func EstimateTextRequestQuota(ctx *gin.Context, info *relaycommon.RelayInfo, modelQuota int) int {
+	type requestedTool struct {
+		Type     string `json:"type"`
+		Name     string `json:"name"`
+		Function struct {
+			Name string `json:"name"`
+		} `json:"function"`
+		Tools []requestedTool `json:"tools"`
+	}
+	var tools []requestedTool
+	// This projection is never written back to the actual response counters.
+	quoted := *info
+	quoted.ResponsesUsageInfo = &relaycommon.ResponsesUsageInfo{BuiltInTools: make(map[string]*relaycommon.BuildInToolInfo)}
+	switch request := info.Request.(type) {
+	case *dto.GeneralOpenAIRequest:
+		if choice, _ := request.ToolChoice.(string); choice != "none" {
+			for _, tool := range request.Tools {
+				tools = append(tools, requestedTool{Type: tool.Type, Name: tool.Function.Name})
+			}
+			var functions []requestedTool
+			_ = common.Unmarshal(request.Functions, &functions)
+			tools = append(tools, functions...)
+			if request.WebSearchOptions != nil && !strings.HasSuffix(info.GetBillingModelName(), "search-preview") {
+				tools = append(tools, requestedTool{Type: dto.BuildInToolWebSearch})
+			}
+		}
+	case *dto.OpenAIResponsesRequest:
+		var choice string
+		_ = common.Unmarshal(request.ToolChoice, &choice)
+		if choice != "none" {
+			_ = common.Unmarshal(request.Tools, &tools)
+		}
+	case *dto.ClaudeRequest:
+		rawChoice, _ := common.Marshal(request.ToolChoice)
+		var choice struct{ Type string }
+		_ = common.Unmarshal(rawChoice, &choice)
+		if choice.Type != "none" {
+			raw, _ := common.Marshal(request.Tools)
+			_ = common.Unmarshal(raw, &tools)
+		}
+	}
+	for index := 0; index < len(tools); index++ {
+		tool := tools[index]
+		switch {
+		case tool.Type == "namespace":
+			tools = append(tools, tool.Tools...)
+		case tool.Type == "" || tool.Type == "function" || tool.Type == "custom":
+			quoted.CountBillableToolCall(dto.BuildInCallFunctionCall, cmp.Or(tool.Name, tool.Function.Name))
+		case strings.HasPrefix(tool.Type, "web_search"):
+			if keys := info.HostedToolPriceKeys[dto.BuildInToolWebSearch]; len(keys) != 0 {
+				for _, key := range keys {
+					quoted.SetBillableToolCount(key, 1)
+				}
+				continue
+			}
+			name := dto.BuildInToolWebSearch
+			if strings.HasPrefix(tool.Type, "web_search_preview") {
+				name = dto.BuildInToolWebSearchPreview
+			}
+			quoted.SetBillableToolCount(cmp.Or(info.WebSearchBillingKey, name), 1)
+		case strings.HasPrefix(tool.Type, "web_fetch"):
+			quoted.SetBillableToolCount(cmp.Or(info.WebFetchBillingKey, "web_fetch"), 1)
+		case strings.HasPrefix(tool.Type, "code_execution"):
+			quoted.SetBillableToolCount("code_execution", 1)
+		case strings.HasPrefix(tool.Type, "tool_search"):
+			quoted.SetBillableToolCount("tool_search", 1)
+		default:
+			if keys := info.HostedToolPriceKeys[tool.Type]; len(keys) != 0 {
+				for _, key := range keys {
+					quoted.SetBillableToolCount(key, 1)
+				}
+			} else {
+				quoted.SetBillableToolCount(tool.Type, 1)
+			}
+		}
+	}
+	// Repeated declarations do not promise repeated calls.
+	for _, tool := range quoted.ResponsesUsageInfo.BuiltInTools {
+		tool.CallCount = 1
+	}
+	summary := textQuotaSummary{ModelName: info.GetBillingModelName(), GroupRatio: info.PriceData.GroupRatioInfo.GroupRatio}
+	quota, clamp := common.QuotaFromDecimalChecked(decimal.NewFromInt(int64(modelQuota)).
+		Add(calculateTextToolCallSurcharge(ctx, &quoted, &summary)))
+	noteQuotaClamp(info, clamp)
+	return quota
 }
 
 func calculateTextToolCallSurcharge(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, summary *textQuotaSummary) decimal.Decimal {

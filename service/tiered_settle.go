@@ -204,6 +204,10 @@ func refreshTieredBillingGroup(relayInfo *relaycommon.RelayInfo) (*billingexpr.B
 // estimate before sending. If the initial group was free and skipped
 // pre-consume, switching to a paid group creates the session at that point.
 func PrepareTieredBillingForSelectedGroup(c *gin.Context, relayInfo *relaycommon.RelayInfo) *types.NewAPIError {
+	if relayInfo.Billing != nil && relayInfo.RetryIndex == 0 && relayInfo.TieredBillingSnapshot != nil &&
+		relayInfo.TieredBillingSnapshot.GroupRatio == relayInfo.PriceData.GroupRatioInfo.GroupRatio {
+		return nil // The initial authorization already covered this group and its tools.
+	}
 	snap, err := refreshTieredBillingGroup(relayInfo)
 	if err != nil {
 		return types.NewErrorWithStatusCode(
@@ -214,6 +218,12 @@ func PrepareTieredBillingForSelectedGroup(c *gin.Context, relayInfo *relaycommon
 		)
 	}
 	if snap == nil {
+		if relayInfo.RetryIndex > 0 && relayInfo.ToolQuotaForChannel != nil {
+			quote := relayInfo.ToolQuotaForChannel(c, relayInfo, relayInfo.PriceData.QuotaToPreConsume)
+			if quote > 0 {
+				return PreConsumeBilling(c, quote, relayInfo)
+			}
+		}
 		return nil
 	}
 	if snap.GroupRatio == 0 {
@@ -227,10 +237,14 @@ func PrepareTieredBillingForSelectedGroup(c *gin.Context, relayInfo *relaycommon
 	// initial group was free so downstream state stays consistent.
 	relayInfo.PriceData.FreeModel = false
 
-	if relayInfo.Billing == nil {
-		return PreConsumeBilling(c, snap.EstimatedQuotaAfterGroup, relayInfo)
+	requestQuota := snap.EstimatedQuotaAfterGroup
+	if relayInfo.ToolQuotaForChannel != nil {
+		requestQuota = relayInfo.ToolQuotaForChannel(c, relayInfo, requestQuota)
 	}
-	if err := relayInfo.Billing.Reserve(snap.EstimatedQuotaAfterGroup); err != nil {
+	if relayInfo.Billing == nil {
+		return PreConsumeBilling(c, requestQuota, relayInfo)
+	}
+	if err := relayInfo.Billing.Reserve(requestQuota); err != nil {
 		return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
 	}
 	relayInfo.FinalPreConsumedQuota = relayInfo.Billing.GetPreConsumedQuota()

@@ -9,6 +9,65 @@ import (
 	"gorm.io/gorm"
 )
 
+// Managed wallets and tokens share their SQL balances with durable request
+// settlement. A batch or Redis balance cannot authorize a separate debit.
+func managedQuotaUser(id int) (*User, error) {
+	var user User
+	found := DB.Select("id", "quota", "quota_reclaimed_total").
+		Where("id = ? AND model_execution_revision > 0", id).Limit(1).Find(&user)
+	if found.Error != nil || found.RowsAffected == 0 {
+		return nil, found.Error
+	}
+	return &user, nil
+}
+
+func managedQuotaToken(id int) (*Token, error) {
+	var token Token
+	found := DB.Select("id", "key").Where("id = ? AND billing_context_ref IS NOT NULL AND billing_context_ref <> ''", id).
+		Limit(1).Find(&token)
+	if found.Error != nil || found.RowsAffected == 0 {
+		return nil, found.Error
+	}
+	return &token, nil
+}
+
+// The reclaim fence covers a control-plane transaction whose outcome may not
+// yet be known. Accepted settlements/refunds do not consult it.
+func checkManagedWalletReclaim(userID int, reclaimedTotal int64) error {
+	_, _, floor, err := getUserCacheVersionFloors(userID)
+	if err != nil {
+		// Match native quota admission during a Redis outage. The debit and
+		// any concurrent reclaim still serialize against the same SQL wallet.
+		common.SysLog(common.LogText("could not read wallet reclaim fence; using database quota: %s", err.Error()))
+		return nil
+	}
+	if floor > reclaimedTotal {
+		return ErrUserQuotaReclaimPending
+	}
+	return nil
+}
+
+// A cache outage cannot roll back a committed financial operation. Readers of
+// these objects use SQL for quotas even if stale hashes survive invalidation.
+func invalidateManagedWalletQuotaCache(userID int, tokenKey string) {
+	if !common.RedisEnabled {
+		return
+	}
+	var err error
+	if userID > 0 {
+		err = invalidateUserCache(userID)
+	}
+	if tokenKey != "" {
+		// Retain an unresolved quota-configuration fence from an older writer.
+		const script = `if redis.call('HGET', KEYS[1], 'CacheSchemaVersion') ~= '-1' then redis.call('DEL', KEYS[1]) end return 1`
+		cacheErr := common.RDB.Eval(context.Background(), script, []string{getTokenCacheKey(tokenKey)}).Err()
+		err = errors.Join(err, cacheErr)
+	}
+	if err != nil {
+		common.SysError(common.LogText("failed to invalidate managed quota cache: %s", err.Error()))
+	}
+}
+
 type cacheQuotaResult int
 
 const (
@@ -227,6 +286,20 @@ func TryReserveUserQuota(id int, quota int) (bool, error) {
 	if !common.RedisEnabled {
 		return reserveUserQuotaDB(id, quota)
 	}
+	user, err := managedQuotaUser(id)
+	if err != nil {
+		return false, err
+	}
+	if user != nil {
+		if err := checkManagedWalletReclaim(id, user.QuotaReclaimedTotal); err != nil {
+			return false, err
+		}
+		reserved, err := reserveUserQuotaDB(id, quota)
+		if reserved {
+			invalidateManagedWalletQuotaCache(id, "")
+		}
+		return reserved, err
+	}
 
 	result, err := cacheTryReserveUserQuota(id, int64(quota))
 	if err == nil && result == cacheQuotaMiss {
@@ -264,6 +337,22 @@ func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, 
 	}
 	if quota == 0 {
 		return true, nil
+	}
+	token, err := managedQuotaToken(id)
+	if err != nil {
+		return false, err
+	}
+	if token != nil {
+		if token.Key != key {
+			return false, gorm.ErrRecordNotFound
+		}
+		// Read the current manual budget and unlimited flag in the debit itself.
+		result := DB.Model(&Token{}).Where("id = ? AND (unlimited_quota = ? OR remain_quota >= ?)", id, true, quota).
+			Updates(map[string]any{"remain_quota": gorm.Expr("remain_quota - ?", quota), "used_quota": gorm.Expr("used_quota + ?", quota), "accessed_time": common.GetTimestamp()})
+		if result.Error == nil && result.RowsAffected == 1 {
+			invalidateManagedWalletQuotaCache(0, token.Key)
+		}
+		return result.RowsAffected == 1, result.Error
 	}
 	if unlimited {
 		if common.RedisEnabled {

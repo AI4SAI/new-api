@@ -3,6 +3,8 @@ package model
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -85,6 +87,7 @@ type Log struct {
 	Group                  string            `json:"group" gorm:"index"`
 	Ip                     string            `json:"ip" gorm:"index;default:''"`
 	RequestId              string            `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
+	ManagedRequestRef      *string           `json:"-" gorm:"type:char(64);uniqueIndex"`
 	UpstreamRequestId      string            `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);index:idx_logs_upstream_request_id;default:''"`
 	Other                  string            `json:"other"`
 	Metering               *LogTokenMetering `json:"metering,omitempty" gorm:"-"`
@@ -117,11 +120,191 @@ func ensureLogRequestId(log *Log) {
 func createLog(log *Log) error {
 	ensureLogRequestId(log)
 	if log.Type == LogTypeConsume {
-		metering := log.TokenMetering()
-		log.MeteredInputTokens, log.MeteredCacheReadTokens, log.MeteredOutputTokens =
-			metering.InputTokens, metering.CacheReadTokens, metering.OutputTokens
+		log.setTokenMetering()
 	}
-	return LOG_DB.Create(log).Error
+	// ClickHouse and ordinary historical logs do not participate in the
+	// relational managed request receipt protocol.
+	return LOG_DB.Omit("ManagedRequestRef").Create(log).Error
+}
+
+func (log *Log) setTokenMetering() {
+	metering := log.TokenMetering()
+	log.MeteredInputTokens, log.MeteredCacheReadTokens, log.MeteredOutputTokens =
+		metering.InputTokens, metering.CacheReadTokens, metering.OutputTokens
+}
+
+// PersistConsumeLogReceipt publishes a settled managed request to its log DB.
+// The independent unique key also fences an INSERT whose commit reply was lost.
+func PersistConsumeLogReceipt(entry *Log) (created bool, err error) {
+	if entry == nil || entry.UserId <= 0 || entry.TokenId <= 0 || entry.Type != LogTypeConsume ||
+		entry.RequestId == "" || len(entry.RequestId) > 64 || entry.BillingContextRef == "" || entry.Quota < 0 {
+		return false, ErrModelExecutionInvalid
+	}
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		return false, errors.New("managed wallet receipts require relational log storage")
+	}
+	ref := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%d/%d/%s/%s",
+		entry.UserId, entry.TokenId, entry.BillingContextRef, entry.RequestId))))
+	entry.ManagedRequestRef = &ref
+	entry.setTokenMetering()
+	err = LOG_DB.Transaction(func(tx *gorm.DB) error {
+		var existing []Log
+		// Old log rows lack the managed reference. Keep the original ID when the
+		// same wallet request already produced exactly one consumption row.
+		scope := lockForUpdate(tx).Where("user_id = ? AND token_id = ? AND billing_context_ref = ? AND request_id = ? AND type = ?",
+			entry.UserId, entry.TokenId, entry.BillingContextRef, entry.RequestId, LogTypeConsume)
+		if err := scope.Limit(2).Find(&existing).Error; err != nil {
+			return err
+		}
+		if len(existing) == 0 {
+			row := *entry
+			row.Id = 0
+			if err := tx.Create(&row).Error; err != nil {
+				return err
+			}
+			entry.Id, created = row.Id, true
+			return nil
+		}
+		if len(existing) != 1 || !sameManagedCharge(&existing[0], entry) ||
+			existing[0].ManagedRequestRef != nil && *existing[0].ManagedRequestRef != ref {
+			return ErrModelExecutionConflict
+		}
+		row := existing[0]
+		entry.Id = row.Id
+		changes := make(map[string]any)
+		if row.ManagedRequestRef == nil {
+			changes["managed_request_ref"] = ref
+		}
+		if entry.ManagedSpendingMetered && !row.ManagedSpendingMetered {
+			changes["managed_spending_metered"] = true
+			changes["created_at"] = max(row.CreatedAt, common.GetTimestamp())
+		}
+		// Source recovery can publish the price and identity before the normal
+		// relay writer supplies the original provider and metering detail.
+		if !row.hasManagedUsageDetails() && entry.hasManagedUsageDetails() {
+			changes["other"], changes["content"], changes["channel_id"] = entry.Other, entry.Content, entry.ChannelId
+			changes["prompt_tokens"], changes["completion_tokens"] = entry.PromptTokens, entry.CompletionTokens
+			changes["metered_input_tokens"], changes["metered_cache_read_tokens"], changes["metered_output_tokens"] =
+				entry.MeteredInputTokens, entry.MeteredCacheReadTokens, entry.MeteredOutputTokens
+			changes["use_time"], changes["is_stream"], changes["group"] = entry.UseTime, entry.IsStream, entry.Group
+			changes["ip"], changes["username"], changes["token_name"] = entry.Ip, entry.Username, entry.TokenName
+			changes["created_at"] = max(row.CreatedAt, common.GetTimestamp())
+		}
+		if row.UpstreamRequestId == "" && entry.UpstreamRequestId != "" {
+			changes["upstream_request_id"] = entry.UpstreamRequestId
+		}
+		if len(changes) == 0 {
+			return nil
+		}
+		return tx.Model(&Log{}).Where("id = ?", row.Id).Updates(changes).Error
+	})
+	if err == nil {
+		return created, nil
+	}
+	if errors.Is(err, ErrModelExecutionConflict) {
+		return false, err
+	}
+	// Read outside the failed transaction. A duplicate or lost commit reply
+	// succeeds only if the original write contains the requested facts.
+	var stored Log
+	if readErr := LOG_DB.Where("managed_request_ref = ?", ref).Take(&stored).Error; readErr == nil && sameManagedCharge(&stored, entry) &&
+		(!entry.ManagedSpendingMetered || stored.ManagedSpendingMetered) &&
+		(!entry.hasManagedUsageDetails() || stored.hasManagedUsageDetails()) && (entry.UpstreamRequestId == "" || stored.UpstreamRequestId == entry.UpstreamRequestId) {
+		entry.Id = stored.Id
+		return false, nil
+	}
+	return false, err
+}
+
+func (log *Log) hasManagedUsageDetails() bool {
+	return log.Other != "" || log.ChannelId != 0 || log.PromptTokens != 0 || log.CompletionTokens != 0
+}
+
+func sameManagedCharge(stored, entry *Log) bool {
+	return stored.UserId == entry.UserId && stored.TokenId == entry.TokenId && stored.BillingContextRef == entry.BillingContextRef &&
+		stored.RequestId == entry.RequestId && stored.Type == LogTypeConsume && stored.Quota == entry.Quota &&
+		stored.ManagedSubjectRef == entry.ManagedSubjectRef && stored.BillingPolicyEpoch == entry.BillingPolicyEpoch &&
+		stored.RequestStartedAt == entry.RequestStartedAt && stored.RequestStartedAtUs == entry.RequestStartedAtUs &&
+		cmp.Or(stored.BillingProduct, stored.ModelName) == cmp.Or(entry.BillingProduct, entry.ModelName) &&
+		(stored.UpstreamRequestId == "" || entry.UpstreamRequestId == "" || stored.UpstreamRequestId == entry.UpstreamRequestId)
+}
+
+// StoreManagedSpendingLog binds a relay receipt back to its atomic wallet
+// settlement. Recovery passes nil to publish the facts saved with the charge.
+func StoreManagedSpendingLog(target ManagedSpendingTarget, requestID string, entry *Log) (bool, error) {
+	var request *ManagedSpendingRequest
+	var source Log
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var err error
+		request, err = readManagedWalletRequest(lockForUpdate(tx), target, requestID)
+		if err != nil {
+			return err
+		}
+		if request.Status != ManagedSpendingSettled {
+			return ErrModelExecutionConflict
+		}
+		if entry == nil && request.LogConfirmed {
+			return nil
+		}
+		if err := common.UnmarshalJsonStr(request.LogPayload, &source); err != nil {
+			return err
+		}
+		if source.UserId != target.UserID || source.TokenId != target.TokenID || source.BillingContextRef != target.BillingContextRef ||
+			source.RequestId != requestID || source.Type != LogTypeConsume || source.Quota != request.ChargedQuota {
+			return ErrModelExecutionConflict
+		}
+		if entry == nil {
+			return nil
+		}
+		// Missing attribution can only come from the original wallet settlement.
+		entry.ManagedSubjectRef = cmp.Or(entry.ManagedSubjectRef, source.ManagedSubjectRef)
+		entry.BillingPolicyEpoch = cmp.Or(entry.BillingPolicyEpoch, source.BillingPolicyEpoch)
+		entry.RequestStartedAt = cmp.Or(entry.RequestStartedAt, source.RequestStartedAt)
+		entry.RequestStartedAtUs = cmp.Or(entry.RequestStartedAtUs, source.RequestStartedAtUs)
+		entry.BillingProduct = cmp.Or(entry.BillingProduct, source.BillingProduct)
+		entry.ModelName = cmp.Or(entry.ModelName, source.ModelName)
+		if !sameManagedCharge(&source, entry) {
+			return ErrModelExecutionConflict
+		}
+		newDetails := !source.hasManagedUsageDetails() && entry.hasManagedUsageDetails()
+		newUpstreamID := source.UpstreamRequestId == "" && entry.UpstreamRequestId != ""
+		if !newDetails && !newUpstreamID {
+			return nil
+		}
+		if newDetails {
+			entry.ManagedSpendingMetered, entry.CreatedAt = source.ManagedSpendingMetered, source.CreatedAt
+			entry.Username, entry.TokenName = cmp.Or(entry.Username, source.Username), cmp.Or(entry.TokenName, source.TokenName)
+			entry.UpstreamRequestId = cmp.Or(entry.UpstreamRequestId, source.UpstreamRequestId)
+			source = *entry
+		} else {
+			source.UpstreamRequestId = entry.UpstreamRequestId
+		}
+		// Keep details across a log database outage and process exit. A replay
+		// of the earlier, minimal payload must not acknowledge this version.
+		payload, err := common.Marshal(source)
+		if err != nil {
+			return err
+		}
+		request.LogPayload, request.LogConfirmed = string(payload), false
+		return tx.Model(request).Updates(map[string]any{"log_payload": request.LogPayload, "log_confirmed": false}).Error
+	})
+	if err != nil || entry == nil && request.LogConfirmed {
+		return false, err
+	}
+	created, err := PersistConsumeLogReceipt(&source)
+	if err == nil && entry != nil {
+		*entry = source
+	}
+	if err != nil || request.LogConfirmed {
+		return created, err
+	}
+	err = DB.Model(request).Where("log_payload = ?", request.LogPayload).UpdateColumn("log_confirmed", true).Error
+	return created, err
+}
+
+func RecoverManagedWalletLog(target ManagedSpendingTarget, requestID string) error {
+	_, err := StoreManagedSpendingLog(target, requestID, nil)
+	return err
 }
 
 func clickHouseLogOrder(prefix string) string {
@@ -388,9 +571,10 @@ type RecordConsumeLogParams struct {
 	Other            *LogOther         `json:"other"`
 }
 
-func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams) {
-	if !common.LogConsumeEnabled {
-		return
+func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams) (*Log, error) {
+	managedRequestID := c.GetString("managed_spending_request_id")
+	if !common.LogConsumeEnabled && managedRequestID == "" {
+		return nil, nil
 	}
 	logger.LogInfo(c, common.LogText("record consume log: userId=%d, params=%s", userId, common.GetJsonString(params)))
 	username := c.GetString("username")
@@ -440,11 +624,22 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		UpstreamRequestId: upstreamRequestId,
 		Other:             otherStr,
 	}
-	err := createLog(log)
+	created := true
+	var err error
+	if managedRequestID != "" {
+		log.RequestId = managedRequestID
+		target := ManagedSpendingTarget{UserID: userId, TokenID: params.TokenId, BillingContextRef: log.BillingContextRef}
+		created, err = StoreManagedSpendingLog(target, managedRequestID, log)
+	} else {
+		err = createLog(log)
+	}
 	if err != nil {
 		logger.LogError(c, common.LogText("failed to record log: %s", err.Error()))
+		if managedRequestID != "" {
+			return nil, err
+		}
 	}
-	if common.DataExportEnabled {
+	if common.DataExportEnabled && created {
 		var cacheReadTokens, cacheCreationTokens int
 		if other != nil {
 			cacheReadTokens, _ = other.public["cache_tokens"].(int)
@@ -467,6 +662,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 			NodeName:            common.NodeName,
 		})
 	}
+	return log, err
 }
 
 type RecordTaskBillingLogParams struct {

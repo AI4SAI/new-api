@@ -6,6 +6,11 @@ import (
 	"github.com/MoeForge/moego/ojson"
 )
 
+const (
+	xSearchPostPriceKey    = "x_search_posts"
+	xSearchProfilePriceKey = "x_search_profiles"
+)
+
 // xaiResponsesToolUsage reads xAI's billed server-side tool counts from
 // usage.server_side_tool_usage_details (terminal stream frames carry the
 // cumulative usage under response.usage; num_sources_used is not a billed
@@ -28,10 +33,10 @@ func xaiResponsesToolUsage(raw []byte) map[string]int {
 		counts[dto.BuildInToolWebSearchPreview] = 0
 	}
 	if posts := details.Get("x_posts_fetched"); posts.Exists() {
-		counts["x_search_posts"] = int(posts.Int())
+		counts[xSearchPostPriceKey] = int(posts.Int())
 	}
 	if users := details.Get("x_users_fetched"); users.Exists() {
-		counts["x_search_profiles"] = int(users.Int())
+		counts[xSearchProfilePriceKey] = int(users.Int())
 	}
 	return counts
 }

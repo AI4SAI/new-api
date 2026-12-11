@@ -99,6 +99,7 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 	a.ChannelType = info.ChannelType
 	if info.ChannelType == constant.ChannelTypeAzure && info.RelayMode == relayconstant.RelayModeResponses {
 		info.VendorToolUsage = azureResponsesToolUsage
+		info.HostedToolPriceKeys = map[string][]string{dto.BuildInToolWebSearch: {azureWebSearchPriceKey}}
 	}
 
 	// initialize ThinkingContentInfo when thinking_to_content is enabled

@@ -1,13 +1,101 @@
 package model
 
 import (
+	"net/http/httptest"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
+
+func TestManagedWalletLogRecovery(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			mainDB, kind := managedScopeTestDatabase(t, dialect, "")
+			logDB, _ := managedScopeTestDatabase(t, dialect, "LOG")
+			oldDB, oldLogDB := DB, LOG_DB
+			oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
+			oldExport := common.DataExportEnabled
+			DB, LOG_DB, common.DataExportEnabled = mainDB, logDB, false
+			common.SetDatabaseTypes(kind, kind)
+			t.Cleanup(func() {
+				DB, LOG_DB, common.DataExportEnabled = oldDB, oldLogDB, oldExport
+				common.SetDatabaseTypes(oldMain, oldLog)
+			})
+			require.NoError(t, mainDB.AutoMigrate(&ManagedSpendingRequest{}, &User{}))
+			require.NoError(t, logDB.AutoMigrate(&Log{}))
+			ref, id := uuid.NewString(), common.NewRequestId()
+			target := ManagedSpendingTarget{UserID: 19, TokenID: 37, BillingContextRef: ref}
+			source := Log{UserId: 19, TokenId: 37, BillingContextRef: ref, RequestId: id, Type: LogTypeConsume,
+				ModelName: "model", BillingPolicyEpoch: "1", RequestStartedAt: 100, RequestStartedAtUs: 100000001,
+				CreatedAt: common.GetTimestamp(), Quota: 10, ManagedSpendingMetered: true}
+			payload, err := common.Marshal(source)
+			require.NoError(t, err)
+			request := ManagedSpendingRequest{UserID: 19, TokenID: 37, BillingContextRef: ref, RequestID: id,
+				Status: ManagedSpendingPending, PolicyEpoch: "1", ModelName: "model", BillingProduct: "model",
+				RequestStartedAtUs: source.RequestStartedAtUs}
+			require.NoError(t, mainDB.Create(&request).Error)
+			t.Cleanup(func() {
+				assert.NoError(t, mainDB.Delete(&request).Error)
+				assert.NoError(t, logDB.Where("billing_context_ref = ?", ref).Delete(&Log{}).Error)
+			})
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Set("managed_spending_request_id", id)
+			ctx.Set("model_billing_context_ref", ref)
+			ctx.Set(common.UpstreamRequestIdKey, "provider-request")
+			other := NewLogOther()
+			other.SetPublic("input_tokens_total", 5)
+			params := RecordConsumeLogParams{TokenId: 37, ModelName: "model", Quota: 10, PromptTokens: 5, Other: other}
+			_, err = RecordConsumeLog(ctx, 19, params)
+			require.ErrorIs(t, err, ErrModelExecutionConflict)
+			require.NoError(t, mainDB.Model(&request).Updates(map[string]any{"status": ManagedSpendingSettled,
+				"charged_quota": 10, "log_payload": string(payload)}).Error)
+			logDown := "test:log-db-offline"
+			require.NoError(t, logDB.Callback().Create().Before("gorm:create").Register(logDown, func(tx *gorm.DB) {
+				tx.AddError(assert.AnError)
+			}))
+			_, err = RecordConsumeLog(ctx, 19, params)
+			require.ErrorIs(t, err, assert.AnError)
+			require.NoError(t, logDB.Callback().Create().Remove(logDown))
+
+			// A routine binding read can deliver the receipt after a log outage.
+			require.NoError(t, target.RecoverSettledLogs())
+			require.NoError(t, RecoverManagedWalletLog(target, id))
+			stored, err := ReadManagedWalletRequest(target, id)
+			require.NoError(t, err)
+			require.True(t, stored.LogConfirmed)
+			var row Log
+			require.NoError(t, logDB.Where("billing_context_ref = ? AND request_id = ?", ref, id).Take(&row).Error)
+			require.NotNil(t, row.ManagedRequestRef)
+			assert.Equal(t, "provider-request", row.UpstreamRequestId)
+			assert.Equal(t, 5, row.PromptTokens)
+			for range 2 {
+				rich, err := RecordConsumeLog(ctx, 19, params)
+				require.NoError(t, err)
+				assert.Equal(t, row.Id, rich.Id)
+			}
+			require.NoError(t, logDB.First(&row, row.Id).Error)
+			assert.Equal(t, "provider-request", row.UpstreamRequestId)
+			assert.Equal(t, 5, row.PromptTokens)
+			assert.True(t, row.ManagedSpendingMetered)
+			params.Quota = 20
+			_, err = RecordConsumeLog(ctx, 19, params)
+			assert.ErrorIs(t, err, ErrModelExecutionConflict)
+			params.Quota = 10
+			ctx.Set(common.UpstreamRequestIdKey, "another-provider-request")
+			_, err = RecordConsumeLog(ctx, 19, params)
+			assert.ErrorIs(t, err, ErrModelExecutionConflict)
+			var count int64
+			require.NoError(t, logDB.Model(&Log{}).Where("billing_context_ref = ?", ref).Count(&count).Error)
+			assert.EqualValues(t, 1, count)
+		})
+	}
+}
 
 // TestFormatUserLogsStripsQuotaSaturation verifies the admin-only quota
 // saturation marker (nested under other.admin_info) is removed for non-admin
