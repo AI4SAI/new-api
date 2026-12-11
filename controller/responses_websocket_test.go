@@ -424,7 +424,7 @@ func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*web
 			ctx, gone := c.Request.Context(), fixture.httpClientGone
 			go func() { <-ctx.Done(); close(gone) }()
 		}
-		c.Set(common.RequestIdKey, "responses-http-billing")
+		c.Set(common.RequestIdKey, common.NewRequestId())
 		Relay(c, types.RelayFormatOpenAIResponses)
 	})
 	engine.POST("/pg/chat/completions", middleware.UserAuth(), middleware.Distribute(), func(c *gin.Context) {

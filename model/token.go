@@ -307,6 +307,11 @@ func ValidateUserToken(key string) (token *Token, err error) {
 		return nil, ErrTokenNotProvided
 	}
 	token, err = GetTokenByKey(key, false)
+	if err == nil && common.RedisEnabled && token.hasManagedBillingContext() && token.Status == common.TokenStatusEnabled {
+		// Signed authentication metadata may be cached, while managed wallet
+		// admissions and readbacks use the committed SQL balance.
+		token, err = GetTokenByKey(key, true)
+	}
 	if err == nil {
 		if token.Status == common.TokenStatusExhausted ||
 			token.Status == common.TokenStatusExpired ||
@@ -376,7 +381,7 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 	if !fromDB && common.RedisEnabled {
 		// Try Redis first
 		token, err := cacheGetTokenByKey(key)
-		if err == nil && !token.hasManagedBillingContext() {
+		if err == nil {
 			return token, nil
 		}
 		// Don't return error - fall through to DB
