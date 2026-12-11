@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -28,17 +29,19 @@ import (
 // BillingSession 封装单次请求的预扣费/结算/退款生命周期。
 // 实现 relaycommon.BillingSettler 接口。
 type BillingSession struct {
-	relayInfo        *relaycommon.RelayInfo
-	funding          FundingSource
-	preConsumedQuota int    // 实际预扣额度（信任用户可能为 0）
-	tokenConsumed    int    // 令牌额度实际扣减量
-	extraReserved    int    // 发送前补充预扣的额度（订阅退款时需要单独回滚）
-	trusted          bool   // 是否命中信任额度旁路
-	fundingSettled   bool   // funding.Settle 已成功，资金来源已提交
-	settled          bool   // Settle 全部完成（资金 + 令牌）
-	refunded         bool   // Refund 已调用
-	lang             string // 请求声明的语言，为空表示未声明
-	mu               sync.Mutex
+	relayInfo          *relaycommon.RelayInfo
+	funding            FundingSource
+	preConsumedQuota   int    // 实际预扣额度（信任用户可能为 0）
+	tokenConsumed      int    // 令牌额度实际扣减量
+	managedReservation *int   // nil for requests outside the binding's spending projection
+	extraReserved      int    // 发送前补充预扣的额度（订阅退款时需要单独回滚）
+	trusted            bool   // 是否命中信任额度旁路
+	fundingSettled     bool   // funding.Settle 已成功，资金来源已提交
+	settled            bool   // Settle 全部完成（资金 + 令牌）
+	settlementErr      error  // final outcome, including an unconfirmed database acknowledgement
+	refunded           bool   // Refund 已调用
+	lang               string // 请求声明的语言，为空表示未声明
+	mu                 sync.Mutex
 }
 
 // Settle 根据实际消耗额度进行结算。
@@ -48,23 +51,28 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.settled {
-		return nil
+		return s.settlementErr
+	}
+	if s.refunded {
+		return errors.New("billing session was already refunded")
 	}
 	delta := actualQuota - s.preConsumedQuota
-	if delta == 0 {
-		s.settled = true
-		return nil
-	}
 	// 1) 调整资金来源（仅在尚未提交时执行，防止重复调用）
 	if !s.fundingSettled {
-		if err := s.funding.Settle(delta); err != nil {
-			return err
+		if delta != 0 {
+			if err := s.funding.Settle(delta); err != nil {
+				return err
+			}
 		}
 		s.fundingSettled = true
 	}
+	var managedErr error
+	if s.managedReservation != nil {
+		managedErr = model.SettleManagedSpending(s.relayInfo.TokenId, *s.managedReservation, actualQuota)
+	}
 	// 2) 调整令牌额度
 	var tokenErr error
-	if !s.relayInfo.IsPlayground {
+	if delta != 0 && !s.relayInfo.IsPlayground {
 		if delta > 0 {
 			tokenErr = model.DecreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, delta)
 		} else {
@@ -81,7 +89,8 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		s.relayInfo.SubscriptionPostDelta += int64(delta)
 	}
 	s.settled = true
-	return tokenErr
+	s.settlementErr = errors.Join(managedErr, tokenErr)
+	return s.settlementErr
 }
 
 // Refund 退还所有预扣费，幂等安全，异步执行。
@@ -108,11 +117,16 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	extraReserved := s.extraReserved
 	subscriptionId := s.relayInfo.SubscriptionId
 	funding := s.funding
+	managedReservation := s.managedReservation
 
 	gopool.Go(func() {
 		// 1) 退还资金来源
 		if err := funding.Refund(); err != nil {
 			common.SysLog(common.LogText("error refunding billing source: %s", err.Error()))
+		} else if managedReservation != nil {
+			if err := model.SettleManagedSpending(tokenId, *managedReservation, 0); err != nil {
+				common.SysLog(common.LogText("error releasing managed spending reservation: %s", err.Error()))
+			}
 		}
 		if extraReserved > 0 && funding.Source() == BillingSourceSubscription && subscriptionId > 0 {
 			if err := model.PostConsumeUserSubscriptionDelta(subscriptionId, -int64(extraReserved)); err != nil {
@@ -140,7 +154,7 @@ func (s *BillingSession) needsRefundLocked() bool {
 		// fundingSettled 时资金来源已提交结算，不能再退预扣费
 		return false
 	}
-	if s.tokenConsumed > 0 {
+	if s.tokenConsumed > 0 || s.managedReservation != nil && *s.managedReservation > 0 {
 		return true
 	}
 	// 订阅可能在 tokenConsumed=0 时仍预扣了额度
@@ -164,7 +178,7 @@ func (s *BillingSession) ReserveBeforeSubmit(targetQuota int) error {
 	return s.reserve(targetQuota, true)
 }
 
-func (s *BillingSession) reserve(targetQuota int, requireAvailableQuota bool) error {
+func (s *BillingSession) reserve(targetQuota int, requireAvailableQuota bool) (err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -172,15 +186,29 @@ func (s *BillingSession) reserve(targetQuota int, requireAvailableQuota bool) er
 		_, imageRequest := s.relayInfo.Request.(*dto.ImageRequest)
 		requireAvailableQuota = requireAvailableQuota || imageRequest || s.relayInfo.ImageRequestCount > 0
 	}
-	if s.settled || s.refunded || s.trusted && !requireAvailableQuota || targetQuota <= s.preConsumedQuota {
+	if s.settled || s.refunded {
 		return nil
 	}
 
+	// A trusted wallet can skip advancing cash, but its accepted quote still
+	// uses the same finite authorization as other requests on this binding.
+	if s.managedReservation != nil && targetQuota > *s.managedReservation {
+		additional := targetQuota - *s.managedReservation
+		if _, apiErr := reserveManagedSpending(s.lang, s.relayInfo.TokenId, additional); apiErr != nil {
+			return apiErr
+		}
+		defer func() {
+			if err == nil {
+				*s.managedReservation = targetQuota
+			} else if rollbackErr := model.SettleManagedSpending(s.relayInfo.TokenId, additional, 0); rollbackErr != nil {
+				err = errors.Join(err, rollbackErr)
+			}
+		}()
+	}
+	if s.trusted && !requireAvailableQuota || targetQuota <= s.preConsumedQuota {
+		return nil
+	}
 	delta := targetQuota - s.preConsumedQuota
-	if delta <= 0 {
-		return nil
-	}
-
 	if err := s.reserveFunding(delta, requireAvailableQuota); err != nil {
 		return err
 	}
@@ -418,7 +446,22 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 			funding:   &WalletFunding{userId: relayInfo.UserId},
 			lang:      i18n.StatedLang(c),
 		}
+		if c != nil && relayInfo.TokenId > 0 && c.GetString("model_billing_context_ref") != "" &&
+			(preConsumedQuota != 0 || !fixedFreeRequest(relayInfo)) {
+			tracked, apiErr := reserveManagedSpending(session.lang, relayInfo.TokenId, preConsumedQuota)
+			if apiErr != nil {
+				return nil, apiErr
+			}
+			if tracked {
+				session.managedReservation = &preConsumedQuota
+			}
+		}
 		if apiErr := session.preConsume(c, preConsumedQuota); apiErr != nil {
+			if session.managedReservation != nil {
+				if err := model.SettleManagedSpending(relayInfo.TokenId, preConsumedQuota, 0); err != nil {
+					return nil, types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithStatusCode(http.StatusServiceUnavailable), types.ErrOptionWithSkipRetry())
+				}
+			}
 			return nil, apiErr
 		}
 		return session, nil
@@ -455,6 +498,13 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 	case "wallet_first":
 		session, err := tryWallet()
 		if err != nil {
+			if err.GetErrorCode() == managedSpendingLimitCode {
+				sub, subErr := trySubscription()
+				if subErr == nil || subErr.GetErrorCode() != types.ErrorCodeInsufficientUserQuota {
+					return sub, subErr
+				}
+				return nil, err
+			}
 			if err.GetErrorCode() == types.ErrorCodeInsufficientUserQuota {
 				return trySubscription()
 			}
@@ -488,4 +538,56 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 		}
 		return session, nil
 	}
+}
+
+const managedSpendingLimitCode types.ErrorCode = "managed_spending_limit"
+
+// A zero input estimate does not prove a request is free. An unconditional
+// zero per-request price with no billable tool request does.
+func fixedFreeRequest(info *relaycommon.RelayInfo) bool {
+	if strings.HasSuffix(info.GetBillingModelName(), "search-preview") ||
+		info.ResponsesUsageInfo != nil && len(info.ResponsesUsageInfo.BuiltInTools) != 0 {
+		return false
+	}
+	switch request := info.Request.(type) {
+	case *dto.GeneralOpenAIRequest:
+		if len(request.Tools) != 0 || request.WebSearchOptions != nil {
+			return false
+		}
+	case *dto.ClaudeRequest:
+		if len(request.GetTools()) != 0 {
+			return false
+		}
+	case *dto.OpenAIResponsesRequest:
+		if len(request.GetToolsMap()) != 0 {
+			return false
+		}
+	}
+	if info.PriceData.UsePrice {
+		return info.PriceData.ModelPrice == 0
+	}
+	snap := info.TieredBillingSnapshot
+	if snap == nil || snap.EstimatedBillingUnit != billingexpr.BillingUnitRequest ||
+		snap.EstimatedFixedPrice == nil || *snap.EstimatedFixedPrice != 0 {
+		return false
+	}
+	vars := billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)
+	for name := range vars {
+		if name != "tier" && name != "fixed" {
+			return false
+		}
+	}
+	return len(vars) > 0
+}
+
+func reserveManagedSpending(lang string, tokenID, amount int) (bool, *types.NewAPIError) {
+	tracked, err := model.ReserveManagedSpending(tokenID, amount)
+	if err == nil {
+		return tracked, nil
+	}
+	if errors.Is(err, model.ErrManagedSpendingLimit) {
+		return false, types.NewErrorWithStatusCode(errors.New(i18n.Translate(lang, i18n.MsgModelSpendingLimit)), managedSpendingLimitCode,
+			http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
+	}
+	return false, types.NewErrorWithStatusCode(err, types.ErrorCodeUpdateDataError, http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
 }

@@ -32,6 +32,10 @@ type Token struct {
 	AutoGroups              string         `json:"-" gorm:"type:text"`
 	DeletedAt               gorm.DeletedAt `gorm:"index"`
 	QuotaRevision           int64          `json:"quota_revision" gorm:"not null;default:0"`
+	SpendingRevision        int64          `json:"-" gorm:"not null;default:0"`
+	SpendingCeiling         *int64         `json:"-"`
+	SpendingUsed            int64          `json:"-" gorm:"not null;default:0"`
+	SpendingInFlight        int64          `json:"-" gorm:"not null;default:0"`
 	MetadataRevision        int64          `json:"-" gorm:"not null;default:1"`
 	QuotaMutationRef        string         `json:"-" gorm:"type:varchar(32)"`
 	ManagementCreatorID     int            `json:"management_creator_id,omitempty" gorm:"not null;default:0"`
@@ -576,6 +580,10 @@ func (token *Token) Update(adjustments ...TokenQuotaAdjustment) (err error) {
 		}
 		if current.ManagedSubjectRef != token.ManagedSubjectRef {
 			return ErrManagedResourceScopeDenied
+		}
+		if current.SpendingCeiling != nil && (delta > 0 || token.UnlimitedQuota && !current.UnlimitedQuota) &&
+			(token.UnlimitedQuota || int64(delta) > *current.SpendingCeiling-current.SpendingUsed-current.SpendingInFlight) {
+			return ErrManagedSpendingLimit
 		}
 		if delta != 0 {
 			if current.QuotaRevision != adjustment.ExpectedRevision {

@@ -125,6 +125,8 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/user/managed-account":                   accessTokenScopeRule("user:write"),
 	"GET /api/user/managed-execution":                  accessTokenScopeRule("user:write"),
 	"PUT /api/user/managed-execution":                  accessTokenScopeRule("user:write"),
+	"GET /api/token/managed-spending":                  accessTokenScopeRule("user:write"),
+	"PUT /api/token/managed-spending":                  accessTokenScopeRule("user:write"),
 	"POST /api/user/:id/managed-access-token":          accessTokenScopeRule("user:write"),
 	"POST /api/user/manage":                            accessTokenScopeRule("user:write"),
 	"PUT /api/user/":                                   accessTokenScopeRule("user:write"),

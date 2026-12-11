@@ -37,6 +37,7 @@ const (
 
 	MsgModelAdmissionUnavailable  = "model.admission_unavailable"
 	MsgModelAdmissionDenied       = "model.admission_denied"
+	MsgModelSpendingLimit         = "model.spending_limit"
 	MsgModelBackgroundUnavailable = "model.background_unavailable"
 	MsgModelProtocolUnavailable   = "model.protocol_unavailable"
 

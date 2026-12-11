@@ -100,6 +100,7 @@ func AdmitManagedModel(c *gin.Context, modelName, kind string) *types.NewAPIErro
 	}
 	c.Set("model_billing_policy_epoch", epoch)
 	c.Set("model_billing_request_started_at", started.Unix())
+	c.Set("model_billing_request_started_at_us", started.UnixMicro())
 	return nil
 }
 

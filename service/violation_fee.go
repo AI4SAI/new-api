@@ -131,6 +131,13 @@ func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayIn
 		logger.LogError(ctx, common.LogText("failed to charge violation fee: %s", err.Error()))
 		return false
 	}
+	if session, ok := relayInfo.Billing.(*BillingSession); ok && session.managedReservation != nil {
+		if err := model.SettleManagedSpending(relayInfo.TokenId, 0, feeQuota); err != nil {
+			logger.LogError(ctx, common.LogText("error recording managed spending for charged fee: %s", err.Error()))
+		} else {
+			ctx.Set("managed_spending_metered", true)
+		}
+	}
 
 	model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, feeQuota)
 	model.UpdateChannelUsedQuota(relayInfo.ChannelId, feeQuota)

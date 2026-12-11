@@ -79,6 +79,8 @@ type Log struct {
 	BillingContextRef      string            `json:"billing_context_ref,omitempty" gorm:"type:varchar(36);index;index:idx_model_usage_period,priority:2;index:idx_model_usage_completion,priority:2;index:idx_model_usage_observed,priority:2"`
 	BillingPolicyEpoch     string            `json:"policy_epoch,omitempty" gorm:"type:varchar(20);not null;default:'';index:idx_model_usage_period,priority:3"`
 	RequestStartedAt       int64             `json:"request_started_at,omitempty" gorm:"not null;default:0;index:idx_model_usage_period,priority:4"`
+	RequestStartedAtUs     int64             `json:"request_started_at_us,omitempty" gorm:"column:request_started_at_us"`
+	ManagedSpendingMetered bool              `json:"managed_spending_metered,omitempty"`
 	BillingProduct         string            `json:"billing_product,omitempty" gorm:"type:varchar(256)"`
 	Group                  string            `json:"group" gorm:"index"`
 	Ip                     string            `json:"ip" gorm:"index;default:''"`
@@ -153,7 +155,8 @@ func formatUserLog(log *Log, tokenVisibility ...map[int]TokenLogVisibility) {
 		log.Content, log.Ip, log.Username = "", "", ""
 		log.ChannelId = 0
 		log.RequestId, log.UpstreamRequestId, log.BillingContextRef = "", "", ""
-		log.BillingPolicyEpoch, log.RequestStartedAt = "", 0
+		log.BillingPolicyEpoch, log.RequestStartedAt, log.RequestStartedAtUs = "", 0, 0
+		log.ManagedSpendingMetered = false
 		visibility = logOtherVisibilityDelegated
 	}
 	log.ChannelName = ""
@@ -405,26 +408,28 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		}
 	}
 	log := &Log{
-		UserId:             userId,
-		Username:           username,
-		CreatedAt:          createdAt,
-		Type:               LogTypeConsume,
-		Content:            content,
-		PromptTokens:       params.PromptTokens,
-		CompletionTokens:   params.CompletionTokens,
-		TokenName:          params.TokenName,
-		ModelName:          params.ModelName,
-		Quota:              params.Quota,
-		ChannelId:          params.ChannelId,
-		TokenId:            params.TokenId,
-		ManagedSubjectRef:  c.GetString("managed_subject_ref"),
-		BillingContextRef:  c.GetString("model_billing_context_ref"),
-		BillingPolicyEpoch: c.GetString("model_billing_policy_epoch"),
-		RequestStartedAt:   c.GetInt64("model_billing_request_started_at"),
-		BillingProduct:     c.GetString("model_billing_product"),
-		UseTime:            params.UseTimeSeconds,
-		IsStream:           params.IsStream,
-		Group:              params.Group,
+		UserId:                 userId,
+		Username:               username,
+		CreatedAt:              createdAt,
+		Type:                   LogTypeConsume,
+		Content:                content,
+		PromptTokens:           params.PromptTokens,
+		CompletionTokens:       params.CompletionTokens,
+		TokenName:              params.TokenName,
+		ModelName:              params.ModelName,
+		Quota:                  params.Quota,
+		ChannelId:              params.ChannelId,
+		TokenId:                params.TokenId,
+		ManagedSubjectRef:      c.GetString("managed_subject_ref"),
+		BillingContextRef:      c.GetString("model_billing_context_ref"),
+		BillingPolicyEpoch:     c.GetString("model_billing_policy_epoch"),
+		RequestStartedAt:       c.GetInt64("model_billing_request_started_at"),
+		RequestStartedAtUs:     c.GetInt64("model_billing_request_started_at_us"),
+		ManagedSpendingMetered: c.GetBool("managed_spending_metered"),
+		BillingProduct:         c.GetString("model_billing_product"),
+		UseTime:                params.UseTimeSeconds,
+		IsStream:               params.IsStream,
+		Group:                  params.Group,
 		Ip: func() string {
 			if needRecordIp {
 				return c.ClientIP()
@@ -855,6 +860,7 @@ func CompletedModelUsage(ctx context.Context, userID, tokenID int, bindingRef st
 
 type Stat struct {
 	Quota                int    `json:"quota"`
+	ManagedSpendingQuota *int64 `json:"managed_spending_quota,omitempty"`
 	Rpm                  int    `json:"rpm"`
 	Tpm                  int    `json:"tpm"`
 	RequestCount         int64  `json:"request_count"`
@@ -906,11 +912,14 @@ func (stat *Stat) readMetering(query *gorm.DB) {
 }
 
 func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, nativeIdentity ...LogFilter) (stat Stat, err error) {
-	tx := LOG_DB.Table("logs").Select("COALESCE(sum(quota), 0) quota, COUNT(*) request_count")
+	fields := "COALESCE(sum(quota), 0) quota, COUNT(*) request_count"
+	if len(nativeIdentity) == 1 && nativeIdentity[0].BillingContextRef != nil && *nativeIdentity[0].BillingContextRef != "" {
+		fields += ", COALESCE(SUM(CASE WHEN managed_spending_metered THEN quota ELSE 0 END), 0) managed_spending_quota"
+	}
 	timeColumn := "created_at"
 	if len(nativeIdentity) == 1 && nativeIdentity[0].BillingPolicyEpoch != nil && *nativeIdentity[0].BillingPolicyEpoch != "" {
 		timeColumn = "request_started_at"
-		fields := "COALESCE(sum(quota), 0) quota, COUNT(*) request_count, MIN(request_started_at) request_started_at, MAX(request_started_at) last_request_started_at"
+		fields += ", MIN(request_started_at) request_started_at, MAX(request_started_at) last_request_started_at"
 		if nativeIdentity[0].IncludeMetering {
 			for _, field := range []string{"input_tokens", "cache_read_tokens", "output_tokens"} {
 				column := "metered_" + field
@@ -918,8 +927,8 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 					column, column, common.MaxWalletQuota, column, field)
 			}
 		}
-		tx = tx.Select(fields)
 	}
+	tx := LOG_DB.Table("logs").Select(fields)
 
 	// 为rpm和tpm创建单独的查询
 	rpmTpmQuery := LOG_DB.Table("logs").Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm")

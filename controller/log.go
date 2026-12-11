@@ -388,6 +388,7 @@ func GetLogsStat(c *gin.Context) {
 		"message": "",
 		"data": gin.H{
 			"quota":                   stat.Quota,
+			"managed_spending_quota":  stat.ManagedSpendingQuota,
 			"request_count":           stat.RequestCount,
 			"metering_available":      stat.MeteringAvailable,
 			"input_tokens":            stat.InputTokens,
