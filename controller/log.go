@@ -314,16 +314,21 @@ func GetLogsStat(c *gin.Context) {
 			c.AbortWithStatus(http.StatusBadRequest)
 			return
 		}
-		groups, next, more, err := model.CompletedModelUsage(c.Request.Context(), userID, tokenID, ref.String(), after, pageAfter, since, limit)
+		completionPeriods := c.Query("include_completion_periods") == "true"
+		groups, next, more, err := model.CompletedModelUsage(c.Request.Context(), userID, tokenID, ref.String(), after, pageAfter, since, limit, completionPeriods)
 		if err != nil {
 			common.ApiError(c, err)
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": gin.H{
+		data := gin.H{
 			"user_id": userID, "token_id": tokenID, "billing_context_ref": ref.String(),
 			"after_log_id": after, "page_after_log_id": pageAfter, "completed_since_timestamp": since,
 			"next_log_id": next, "has_more": more, "groups": groups,
-		}})
+		}
+		if completionPeriods {
+			data["include_completion_periods"] = true
+		}
+		common.ApiSuccess(c, data)
 		return
 	}
 	logType, _ := strconv.Atoi(c.Query("type"))

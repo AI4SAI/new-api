@@ -406,6 +406,71 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 	}
 }
 
+func TestManagedReceiptKeepsPublishedDailyExport(t *testing.T) {
+	owner, token := setupResponsesWSRequestTest(t)
+	require.NoError(t, model.LOG_DB.AutoMigrate(&model.Log{}))
+	today := time.Now().UTC().Truncate(24 * time.Hour).Unix()
+	original := model.Log{UserId: owner.Id, TokenId: token.Id, BillingContextRef: "11111111-1111-4111-8111-111111111111",
+		RequestId: common.NewRequestId(), ModelName: "export-model", Type: model.LogTypeConsume, CreatedAt: today - 2, Quota: 10}
+	require.NoError(t, model.LOG_DB.Create(&original).Error)
+	t.Cleanup(func() { require.NoError(t, model.LOG_DB.Delete(&original).Error) })
+	scope := fmt.Sprintf("type=2&user_id=%d&token_id=%d&billing_context_ref=%s", owner.Id, token.Id, original.BillingContextRef)
+	checkDays := func(phase string) {
+		t.Helper()
+		for _, day := range []struct {
+			start int64
+			count int
+		}{{today - 86400, 1}, {today, 0}} {
+			query := fmt.Sprintf("%s&start_timestamp=%d&end_timestamp=%d", scope, day.start, day.start+86399)
+			report := callLogHandler(t, GetLogsStat, owner.Id, common.RoleAdminUser, query)[0]
+			require.Equal(t, true, report["success"])
+			assert.EqualValues(t, day.count*original.Quota, report["data"].(map[string]any)["quota"])
+			rows := callLogHandler(t, ExportAllLogs, owner.Id, common.RoleAdminUser, query)
+			require.Len(t, rows, day.count+1)
+			assert.Equal(t, true, rows[day.count]["success"])
+			assert.EqualValues(t, day.count, rows[day.count]["data"].(map[string]any)["count"])
+			if day.count != 0 {
+				assert.EqualValues(t, original.Id, rows[0]["id"])
+				assert.EqualValues(t, original.Quota, rows[0]["quota"])
+				assert.EqualValues(t, original.CreatedAt, rows[0]["created_at"])
+			}
+			t.Logf("%s UTC %s: report %v, exported %d rows, request IDs %v", phase,
+				time.Unix(day.start, 0).UTC().Format(time.DateOnly), report["data"].(map[string]any)["quota"], len(rows)-1, exportedRequestIds(rows))
+		}
+	}
+	checkDays("before")
+	receipt := original
+	receipt.ManagedSpendingMetered, receipt.UpstreamRequestId = true, "export-provider"
+	receipt.RequestStartedAtUs = (today-120)*1_000_000 + 345
+	created, err := model.PersistConsumeLogReceipt(&receipt)
+	require.NoError(t, err)
+	require.False(t, created)
+	require.Equal(t, today-120, receipt.RequestStartedAt)
+	checkDays("after")
+	conflict := receipt
+	conflict.RequestStartedAtUs++
+	_, err = model.PersistConsumeLogReceipt(&conflict)
+	require.ErrorIs(t, err, model.ErrModelExecutionConflict)
+	detail := callLogHandler(t, GetAllLogs, owner.Id, common.RoleAdminUser, scope+"&policy_epoch=")[0]["data"].(map[string]any)
+	require.EqualValues(t, 1, detail["total"])
+	verified := detail["items"].([]any)[0].(map[string]any)
+	assert.EqualValues(t, receipt.RequestStartedAtUs, verified["request_started_at_us"])
+	assert.EqualValues(t, original.CreatedAt, verified["created_at"])
+	require.NotNil(t, receipt.ReceiptUpdatedAt)
+	assert.EqualValues(t, *receipt.ReceiptUpdatedAt, verified["receipt_updated_at"])
+	activity := fmt.Sprintf("%s&activity=true&after_log_id=%d&page_after_log_id=0&completed_since_timestamp=%d",
+		scope, original.Id, today)
+	old := callLogHandler(t, GetLogsStat, owner.Id, common.RoleAdminUser, activity)[0]["data"].(map[string]any)
+	assert.NotContains(t, old, "include_completion_periods")
+	assert.Empty(t, old["groups"])
+	updated := callLogHandler(t, GetLogsStat, owner.Id, common.RoleAdminUser, activity+"&include_completion_periods=true")[0]["data"].(map[string]any)
+	assert.Equal(t, true, updated["include_completion_periods"])
+	assert.EqualValues(t, original.Id, updated["next_log_id"])
+	assert.Equal(t, []any{map[string]any{"policy_epoch": "", "model": original.ModelName,
+		"from_timestamp": float64(original.CreatedAt), "to_timestamp": float64(original.CreatedAt)}}, updated["groups"])
+	t.Logf("receipt activity: %s", common.GetJsonString(updated))
+}
+
 func TestLogExportRules(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	db, _ := newAuditTestDatabase(t, "sqlite", "")

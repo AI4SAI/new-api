@@ -3,6 +3,7 @@ package model
 import (
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/gin-gonic/gin"
@@ -12,6 +13,150 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+func TestManagedReceiptAccountingAcrossDays(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			mainDB, kind := managedScopeTestDatabase(t, dialect, "")
+			logDB, _ := managedScopeTestDatabase(t, dialect, "CROSSDAY_LOG")
+			oldDB, oldLog, oldMainKind, oldLogKind := DB, LOG_DB, common.MainDatabaseType(), common.LogDatabaseType()
+			DB, LOG_DB = mainDB, logDB
+			common.SetDatabaseTypes(kind, kind)
+			t.Cleanup(func() { DB, LOG_DB = oldDB, oldLog; common.SetDatabaseTypes(oldMainKind, oldLogKind) })
+			require.NoError(t, mainDB.AutoMigrate(&ManagedSpendingRequest{}))
+			require.False(t, logDB.Migrator().HasTable(&Log{}), "the schema upgrade fixture requires an empty log database")
+			require.NoError(t, logDB.AutoMigrate(&Log{}))
+			t.Cleanup(func() { assert.NoError(t, logDB.Migrator().DropTable(&Log{})) })
+			require.True(t, logDB.Migrator().HasIndex(&Log{}, "idx_model_receipt_updated"))
+			require.NoError(t, logDB.Migrator().DropIndex(&Log{}, "idx_model_receipt_updated"))
+			require.NoError(t, logDB.Migrator().DropColumn(&Log{}, "ReceiptUpdatedAt"))
+			if dialect == "sqlite" {
+				pool, err := logDB.DB()
+				require.NoError(t, err)
+				pool.SetMaxOpenConns(1)
+			}
+			today := time.Now().UTC().Truncate(24 * time.Hour).Unix()
+			ref := uuid.NewString()
+			target := ManagedSpendingTarget{UserID: 19, TokenID: 37, BillingContextRef: ref}
+			t.Cleanup(func() {
+				assert.NoError(t, mainDB.Where("billing_context_ref = ?", ref).Delete(&ManagedSpendingRequest{}).Error)
+			})
+			original := Log{UserId: target.UserID, TokenId: target.TokenID, BillingContextRef: ref,
+				RequestId: common.NewRequestId(), Type: LogTypeConsume, Quota: 10, ModelName: "original",
+				BillingPolicyEpoch: "1", RequestStartedAt: today - 86460, CreatedAt: today - 120}
+			require.NoError(t, logDB.Omit("ReceiptUpdatedAt").Create(&original).Error)
+			for range 2 {
+				require.NoError(t, logDB.AutoMigrate(&Log{}))
+				require.True(t, logDB.Migrator().HasIndex(&Log{}, "idx_model_receipt_updated"))
+				var prior Log
+				require.NoError(t, logDB.First(&prior, original.Id).Error)
+				require.Equal(t, original, prior)
+				require.Nil(t, prior.ReceiptUpdatedAt)
+			}
+			rich := original
+			rich.ManagedSpendingMetered, rich.UpstreamRequestId, rich.PromptTokens = true, "original-provider-id", 5
+			created, err := PersistConsumeLogReceipt(&rich)
+			require.NoError(t, err)
+			require.False(t, created)
+			var row Log
+			require.NoError(t, logDB.First(&row, original.Id).Error)
+			require.Equal(t, original.CreatedAt, row.CreatedAt)
+			require.NotNil(t, row.ReceiptUpdatedAt)
+			require.GreaterOrEqual(t, *row.ReceiptUpdatedAt, today)
+			require.Equal(t, rich.UpstreamRequestId, row.UpstreamRequestId)
+			require.Equal(t, rich.PromptTokens, row.PromptTokens)
+			scope := LogFilter{UserID: &target.UserID, TokenID: &target.TokenID, BillingContextRef: &ref}
+			for _, period := range []struct {
+				start int64
+				want  int
+			}{{today - 86400, 10}, {today, 0}} {
+				end := period.start + 86400 - 1
+				stat, err := SumUsedQuota(LogTypeConsume, period.start, end, "", "", "", 0, "", scope)
+				require.NoError(t, err)
+				require.Equal(t, period.want, stat.Quota)
+				require.NotNil(t, stat.ManagedSpendingQuota)
+				require.EqualValues(t, period.want, *stat.ManagedSpendingQuota)
+				filter := scope
+				filter.StartTimestamp, filter.EndTimestamp = period.start, end
+				var exported []int
+				require.NoError(t, StreamAllLogs(t.Context(), filter, common.RoleRootUser, func(item *Log) error {
+					exported = append(exported, item.Id)
+					return nil
+				}))
+				var want []int
+				if period.want > 0 {
+					want = []int{original.Id}
+				}
+				require.Equal(t, want, exported)
+			}
+
+			// The collector has already consumed yesterday's IDs. The first log
+			// for this settled request can still appear today after a log outage.
+			late := Log{UserId: target.UserID, TokenId: target.TokenID, BillingContextRef: ref,
+				RequestId: common.NewRequestId(), Type: LogTypeConsume, Quota: 7, ModelName: "late",
+				CreatedAt: today - 60, ManagedSpendingMetered: true}
+			payload, err := common.Marshal(late)
+			require.NoError(t, err)
+			request := ManagedSpendingRequest{UserID: target.UserID, TokenID: target.TokenID, BillingContextRef: ref,
+				RequestID: late.RequestId, ModelName: late.ModelName, BillingProduct: late.ModelName,
+				ChargedQuota: late.Quota, Status: ManagedSpendingSettled, LogPayload: string(payload)}
+			require.NoError(t, mainDB.Create(&request).Error)
+			require.NoError(t, RecoverManagedWalletLog(target, late.RequestId))
+			var published Log
+			require.NoError(t, logDB.Where("request_id = ?", late.RequestId).Take(&published).Error)
+			require.Equal(t, late.CreatedAt, published.CreatedAt)
+			require.NotNil(t, published.ReceiptUpdatedAt)
+			require.GreaterOrEqual(t, *published.ReceiptUpdatedAt, today)
+
+			// A positive epoch reports request time, while an unversioned row
+			// can only identify its original completion window.
+			high := int64(published.Id)
+			wantFirst := ModelUsageActivity{PolicyEpoch: "1", Model: original.ModelName, FromTimestamp: original.RequestStartedAt, ToTimestamp: original.RequestStartedAt}
+			legacy, _, more, err := CompletedModelUsage(t.Context(), target.UserID, target.TokenID, ref, high, 0, today, 1)
+			require.NoError(t, err)
+			require.Equal(t, []ModelUsageActivity{wantFirst}, legacy)
+			require.False(t, more)
+			page, cursor, more, err := CompletedModelUsage(t.Context(), target.UserID, target.TokenID, ref, high, 0, today, 1, true)
+			require.NoError(t, err)
+			require.Equal(t, legacy, page)
+			require.True(t, more)
+			require.EqualValues(t, original.Id, cursor)
+
+			// A gateway publishes another settled receipt while the collector
+			// is between pages and an earlier receipt is replayed.
+			concurrent := late
+			concurrent.RequestId, concurrent.ModelName, concurrent.CreatedAt = common.NewRequestId(), "concurrent", today-30
+			written := make(chan error, 1)
+			go func() { _, writeErr := PersistConsumeLogReceipt(&concurrent); written <- writeErr }()
+			require.NoError(t, RecoverManagedWalletLog(target, late.RequestId))
+			require.NoError(t, <-written)
+			for _, item := range []Log{published, concurrent} {
+				page, cursor, more, err = CompletedModelUsage(t.Context(), target.UserID, target.TokenID, ref, high, cursor, today, 1, true)
+				require.NoError(t, err)
+				require.Equal(t, []ModelUsageActivity{{Model: item.ModelName, FromTimestamp: item.CreatedAt, ToTimestamp: item.CreatedAt}}, page)
+				require.EqualValues(t, item.Id, cursor)
+				require.Equal(t, item.Id != concurrent.Id, more)
+			}
+			stat, err := SumUsedQuota(LogTypeConsume, today-86400, today-1, "", "", "", 0, "", scope)
+			require.NoError(t, err)
+			require.Equal(t, original.Quota+late.Quota+concurrent.Quota, stat.Quota)
+			stat, err = SumUsedQuota(LogTypeConsume, today, today+86400-1, "", "", "", 0, "", scope)
+			require.NoError(t, err)
+			require.Zero(t, stat.Quota)
+
+			// Set a distinct observed second so a same-input replay cannot pass
+			// merely because both test calls happened in the same second.
+			observed := today - 1
+			require.NoError(t, logDB.Model(&row).UpdateColumn("receipt_updated_at", observed).Error)
+			created, err = PersistConsumeLogReceipt(&rich)
+			require.NoError(t, err)
+			require.False(t, created)
+			require.Equal(t, original.Id, rich.Id)
+			require.NoError(t, logDB.First(&row, original.Id).Error)
+			require.Equal(t, observed, *row.ReceiptUpdatedAt)
+		})
+	}
+}
 
 func TestManagedWalletLogRecovery(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
