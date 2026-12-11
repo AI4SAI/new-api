@@ -85,11 +85,12 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 			))
 		}
 
-		if err := relayInfo.Billing.Settle(actualQuota); err != nil {
-			return err
+		err := relayInfo.Billing.Settle(actualQuota)
+		if session, ok := relayInfo.Billing.(*BillingSession); ok && ctx != nil {
+			ctx.Set("managed_spending_metered", session.managedSpendingSettled.Load())
 		}
-		if session, ok := relayInfo.Billing.(*BillingSession); ok && session.managedReservation != nil {
-			ctx.Set("managed_spending_metered", true)
+		if err != nil {
+			return err
 		}
 
 		// 发送额度通知（订阅计费使用订阅剩余额度）

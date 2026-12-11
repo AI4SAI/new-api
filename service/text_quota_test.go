@@ -23,6 +23,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/google/uuid"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -98,15 +99,15 @@ func TestFixedPriceBillingDatabaseMatrix(t *testing.T) {
 }
 
 func exerciseManagedSpending(t *testing.T, db *gorm.DB) {
-	const ref = "11111111-1111-4111-8111-111111111110"
 	const balance = 1_000_000
-	refValue := ref
+	ref := uuid.NewString()
 	user := model.User{Username: "managed-spend-test", Status: common.UserStatusEnabled, Quota: balance}
 	require.NoError(t, db.Create(&user).Error)
-	token := model.Token{UserId: user.Id, Name: "managed-spend", Key: "managed-spend-test", BillingContextRef: &refValue,
+	token := model.Token{UserId: user.Id, Name: "managed-spend", Key: "managed-spend-test", BillingContextRef: &ref,
 		BillingContextConfirmed: true, Status: common.TokenStatusEnabled, RemainQuota: balance}
 	require.NoError(t, db.Create(&token).Error)
 	t.Cleanup(func() {
+		require.NoError(t, model.LOG_DB.Where("billing_context_ref = ?", ref).Delete(&model.Log{}).Error)
 		require.NoError(t, db.Unscoped().Delete(&token).Error)
 		require.NoError(t, db.Unscoped().Delete(&user).Error)
 	})
@@ -194,7 +195,7 @@ func exerciseManagedSpending(t *testing.T, db *gorm.DB) {
 
 	_, err = target.Apply(2, 3, common.GetPointer(int64(200)))
 	require.NoError(t, err)
-	_, first, apiErr = start("wallet_only", 30)
+	ctx, first, apiErr = start("wallet_only", 30)
 	require.Nil(t, apiErr)
 	_, other, apiErr := start("wallet_only", 35)
 	require.Nil(t, apiErr)
@@ -204,13 +205,35 @@ func exerciseManagedSpending(t *testing.T, db *gorm.DB) {
 			tx.AddError(fmt.Errorf("settlement acknowledgement lost"))
 		}
 	}))
-	err = first.Billing.Settle(10)
+	err = SettleBilling(ctx, first, 10)
 	require.NoError(t, db.Callback().Update().Remove(callback))
 	require.ErrorContains(t, err, "settlement acknowledgement lost")
-	require.ErrorIs(t, first.Billing.Settle(10), err)
+	require.ErrorIs(t, SettleBilling(ctx, first, 10), err)
+	model.RecordConsumeLog(ctx, user.Id, model.RecordConsumeLogParams{TokenId: token.Id, Quota: 10})
 	check(95, 35)
 	require.NoError(t, other.Billing.Settle(35))
 	check(130, 0)
+
+	ctx, first, apiErr = start("wallet_only", 20)
+	require.Nil(t, apiErr)
+	const failTokenDelta = "test:fail_ordinary_token_settlement"
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register(failTokenDelta, func(tx *gorm.DB) {
+		if values, ok := tx.Statement.Dest.(map[string]any); ok && tx.Statement.Table == "tokens" && values["used_quota"] != nil {
+			tx.AddError(fmt.Errorf("ordinary token adjustment failed"))
+		}
+	}))
+	err = SettleBilling(ctx, first, 20)
+	require.NoError(t, db.Callback().Update().Remove(failTokenDelta))
+	require.ErrorContains(t, err, "ordinary token adjustment failed")
+	require.ErrorIs(t, SettleBilling(ctx, first, 20), err)
+	model.RecordConsumeLog(ctx, user.Id, model.RecordConsumeLogParams{TokenId: token.Id, Quota: 20})
+	check(150, 0)
+	stat, err := model.SumUsedQuota(model.LogTypeConsume, 0, 0, "", "", "", 0, "",
+		model.LogFilter{UserID: &user.Id, TokenID: &token.Id, BillingContextRef: &ref})
+	require.NoError(t, err)
+	require.Equal(t, 30, stat.Quota)
+	require.NotNil(t, stat.ManagedSpendingQuota)
+	require.EqualValues(t, 20, *stat.ManagedSpendingQuota)
 }
 
 func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -42,6 +43,8 @@ type BillingSession struct {
 	refunded           bool   // Refund 已调用
 	lang               string // 请求声明的语言，为空表示未声明
 	mu                 sync.Mutex
+
+	managedSpendingSettled atomic.Bool // confirmation used by the original consumption receipt
 }
 
 // Settle 根据实际消耗额度进行结算。
@@ -69,6 +72,7 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	var managedErr error
 	if s.managedReservation != nil {
 		managedErr = model.SettleManagedSpending(s.relayInfo.TokenId, *s.managedReservation, actualQuota)
+		s.managedSpendingSettled.Store(managedErr == nil)
 	}
 	// 2) 调整令牌额度
 	var tokenErr error
