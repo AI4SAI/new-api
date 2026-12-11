@@ -63,11 +63,43 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
 	}
-	if priceData.FreeModel {
+	totalQuota := priceData.QuotaToPreConsume
+	withTools := strings.HasSuffix(info.GetBillingModelName(), "search-preview")
+	switch request := info.Request.(type) {
+	case *dto.GeneralOpenAIRequest:
+		withTools = withTools || len(request.Tools) != 0 || len(request.Functions) != 0 || request.WebSearchOptions != nil
+	case *dto.OpenAIResponsesRequest:
+		withTools = withTools || len(request.Tools) != 0
+	case *dto.ClaudeRequest:
+		withTools = withTools || request.Tools != nil
+	}
+	if withTools {
+		info.ToolQuotaForChannel = estimateToolQuotaForChannel
+		totalQuota = estimateToolQuotaForChannel(c, info, totalQuota)
+	}
+	if priceData.FreeModel && totalQuota == 0 {
 		logger.LogInfo(c, common.LogText("model %s is free, skipping pre-consume", info.OriginModelName))
 		return nil
 	}
-	return service.PreConsumeBilling(c, priceData.QuotaToPreConsume, info)
+	info.PriceData.FreeModel = false
+	return service.PreConsumeBilling(c, totalQuota, info)
+}
+
+func estimateToolQuotaForChannel(c *gin.Context, info *relaycommon.RelayInfo, modelQuota int) int {
+	channelType := common.GetContextKeyInt(c, constant.ContextKeyChannelType)
+	apiType, _ := common.ChannelType2APIType(channelType)
+	// Keep estimation independent of actual provider response counters.
+	quote := relaycommon.RelayInfo{Request: info.Request, OriginModelName: info.OriginModelName,
+		BillingModelName: info.BillingModelName, RelayMode: info.RelayMode, RelayFormat: info.RelayFormat,
+		PriceData: info.PriceData, ChannelMeta: &relaycommon.ChannelMeta{ChannelType: channelType, ApiType: apiType, UpstreamModelName: info.OriginModelName}}
+	if adaptor := GetAdaptor(apiType); adaptor != nil {
+		adaptor.Init(&quote)
+	}
+	totalQuota := service.EstimateTextRequestQuota(c, &quote, modelQuota)
+	if info.QuotaClamp == nil {
+		info.QuotaClamp = quote.QuotaClamp
+	}
+	return totalQuota
 }
 
 // RefundFailedRequestBilling applies the common final-failure policy after all
@@ -77,9 +109,6 @@ func RefundFailedRequestBilling(c *gin.Context, info *relaycommon.RelayInfo, api
 		return nil
 	}
 	apiErr = service.NormalizeViolationFeeError(apiErr)
-	if info.Billing != nil {
-		info.Billing.Refund(c)
-	}
-	service.ChargeViolationFeeIfNeeded(c, info, apiErr)
+	service.FinishFailedRequestBilling(c, info, apiErr)
 	return apiErr
 }

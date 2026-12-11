@@ -43,12 +43,12 @@ func TestManagedReclaimPreservesInflightDeltasAndResolvesUnknownResults(t *testi
 			user, grant, request := managedReclaimFixture(t, true)
 			key := Token{UserId: user.Id, Key: common.GetUUID(), Status: common.TokenStatusEnabled, RemainQuota: 87, UsedQuota: 13}
 			require.NoError(t, DB.Create(&key).Error)
-			// The cache includes a real in-flight deduction absent from the DB.
+			// Managed wallet reservations reach SQL before an independent reclaim.
 			common.BatchUpdateEnabled = true
 			reserved, reserveErr := TryReserveUserQuota(user.Id, 70)
 			require.NoError(t, reserveErr)
 			require.True(t, reserved)
-			assert.Equal(t, 100, getUserQuotaFromDB(t, user.Id))
+			assert.Equal(t, 30, getUserQuotaFromDB(t, user.Id))
 			original := DB
 			if stage == "redis_reply_lost" || stage == "redis_before_eval" {
 				common.RDB.AddHook(&quotaReplyLossHook{scriptMatch: "local reclaimed = tonumber(ARGV[17])", before: stage == "redis_before_eval"})
@@ -66,16 +66,13 @@ func TestManagedReclaimPreservesInflightDeltasAndResolvesUnknownResults(t *testi
 				require.Error(t, err)
 			}
 			if stage == "db_rollback" {
-				assert.Equal(t, 100, getUserQuotaFromDB(t, user.Id))
-				cached, cacheErr := cacheGetUserBase(user.Id)
-				require.NoError(t, cacheErr)
-				assert.Equal(t, 30, cached.Quota)
+				assert.Equal(t, 30, getUserQuotaFromDB(t, user.Id))
 			}
 			receipt, err = ReclaimManagedRedemption(request)
 			require.NoError(t, err)
 			assert.True(t, receipt.Completed)
 			assert.Equal(t, "reclaimed", receipt.Outcome)
-			assert.Equal(t, 20, getUserQuotaFromDB(t, user.Id))
+			assert.Equal(t, -50, getUserQuotaFromDB(t, user.Id))
 			assert.Equal(t, 80, receipt.ReclaimedQuota)
 			repeated, err := ReadManagedRedemptionReclaim(request.GrantRef, user.Id)
 			require.NoError(t, err)
@@ -83,9 +80,7 @@ func TestManagedReclaimPreservesInflightDeltasAndResolvesUnknownResults(t *testi
 			cached, err := cacheGetUserBase(user.Id)
 			require.NoError(t, err)
 			assert.Equal(t, -50, cached.Quota)
-			require.NoError(t, cacheIncrUserQuota(user.Id, 20)) // Original request refund remains independent.
-			addNewRecord(BatchUpdateTypeUserQuota, user.Id, 20)
-			batchUpdate()
+			require.NoError(t, IncreaseUserQuota(user.Id, 20, false)) // Original request refund remains independent.
 			repeated, err = ReclaimManagedRedemption(request)
 			require.NoError(t, err)
 			assert.Equal(t, receipt, repeated)

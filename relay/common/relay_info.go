@@ -198,7 +198,9 @@ type RelayInfo struct {
 	// and again before settlement. Non-nil only when billing mode is "tiered_expr".
 	TieredBillingSnapshot *billingexpr.BillingSnapshot
 	BillingRequestInput   *billingexpr.RequestInput
-	BillingImageCount     *int
+	// Declared tools may acquire different prices when a retry selects another supplier.
+	ToolQuotaForChannel func(*gin.Context, *RelayInfo, int) int
+	BillingImageCount   *int
 	// ImageRequestCount is the effective quantity sent on the current attempt;
 	// ImageQuotaBeforeGroup is the frozen legacy estimate before request ratios.
 	ImageRequestCount     int
@@ -232,6 +234,9 @@ type RelayInfo struct {
 	// upstream that bills page fetches under its own price list; empty keeps
 	// the protocol default web_fetch.
 	WebFetchBillingKey string
+	// A supplier can report a hosted tool under more than one billing item.
+	// These are possible prices for the quote. Only response counts are billed.
+	HostedToolPriceKeys map[string][]string
 	// requestInferredToolKey is the tool-price key RecordRequestInferredToolCall
 	// billed for the current channel attempt.
 	requestInferredToolKey string
@@ -360,6 +365,7 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	info.VendorToolUsage = nil
 	info.WebSearchBillingKey = ""
 	info.WebFetchBillingKey = ""
+	info.HostedToolPriceKeys = nil
 	if info.requestInferredToolKey != "" && info.ResponsesUsageInfo != nil {
 		delete(info.ResponsesUsageInfo.BuiltInTools, info.requestInferredToolKey)
 	}

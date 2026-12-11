@@ -131,7 +131,9 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 }
 
 func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
-
+	info.HostedToolPriceKeys = map[string][]string{
+		dto.BuildInToolWebSearch: {dto.BuildInToolGoogleSearch, relaycommon.GoogleSearchGroundedPromptTool},
+	}
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {

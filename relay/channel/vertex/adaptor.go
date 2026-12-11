@@ -126,6 +126,7 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 		a.RequestMode = RequestModeOpenSource
 	} else {
 		a.RequestMode = RequestModeGemini
+		(&gemini.Adaptor{}).Init(info)
 	}
 }
 

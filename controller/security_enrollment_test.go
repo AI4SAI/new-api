@@ -626,12 +626,12 @@ func TestNativeBillingStatUsesRequestPolicyAndStartAfterLateCompletion(t *testin
 	require.NoError(t, model.LOG_DB.Migrator().DropIndex(&model.Log{}, "idx_model_usage_observed"))
 	require.NoError(t, model.LOG_DB.Migrator().DropColumn(&model.Log{}, "BillingPolicyEpoch"))
 	require.NoError(t, model.LOG_DB.Migrator().DropColumn(&model.Log{}, "RequestStartedAt"))
-	for _, field := range []string{"MeteredInputTokens", "MeteredCacheReadTokens", "MeteredOutputTokens"} {
+	for _, field := range []string{"MeteredInputTokens", "MeteredCacheReadTokens", "MeteredOutputTokens", "ManagedSpendingMetered", "RequestStartedAtUs"} {
 		require.NoError(t, model.LOG_DB.Migrator().DropColumn(&model.Log{}, field))
 	}
 	ref := "11111111-1111-4111-8111-111111111111"
 	legacy := model.Log{UserId: 7, TokenId: 13, Type: model.LogTypeConsume, ModelName: "model", Quota: 5, CreatedAt: 150, BillingContextRef: ref}
-	require.NoError(t, model.LOG_DB.Omit("BillingPolicyEpoch", "RequestStartedAt", "MeteredInputTokens", "MeteredCacheReadTokens", "MeteredOutputTokens").Create(&legacy).Error)
+	require.NoError(t, model.LOG_DB.Omit("BillingPolicyEpoch", "RequestStartedAt", "MeteredInputTokens", "MeteredCacheReadTokens", "MeteredOutputTokens", "ManagedSpendingMetered", "RequestStartedAtUs").Create(&legacy).Error)
 	for range 2 {
 		require.NoError(t, model.LOG_DB.AutoMigrate(&model.Log{}))
 	}
@@ -657,6 +657,7 @@ func TestNativeBillingStatUsesRequestPolicyAndStartAfterLateCompletion(t *testin
 		var result struct {
 			Data struct {
 				Quota       int
+				Spending    *int64 `json:"managed_spending_quota"`
 				PolicyEpoch string `json:"policy_epoch"`
 				Filtered    bool   `json:"policy_epoch_filtered"`
 				Started     *int64 `json:"request_started_at"`
@@ -667,6 +668,7 @@ func TestNativeBillingStatUsesRequestPolicyAndStartAfterLateCompletion(t *testin
 		}
 		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
 		assert.Equal(t, tc.quota, result.Data.Quota)
+		assert.Equal(t, new(int64(0)), result.Data.Spending)
 		assert.True(t, result.Data.Filtered)
 		assert.Equal(t, tc.epoch, result.Data.PolicyEpoch)
 		assert.Equal(t, tc.started, result.Data.Started)
@@ -718,6 +720,40 @@ func TestNativeBillingStatUsesRequestPolicyAndStartAfterLateCompletion(t *testin
 	require.Len(t, entries, 1)
 	assert.EqualValues(t, 1, total)
 	assert.Equal(t, rows[0].Id, entries[0].Id)
+
+	// A wallet request accepted before projection and a later metered request can
+	// share a start second. Only the admission receipt distinguishes their quota.
+	oldConsume, oldExport := common.LogConsumeEnabled, common.DataExportEnabled
+	common.LogConsumeEnabled, common.DataExportEnabled = true, false
+	t.Cleanup(func() { common.LogConsumeEnabled, common.DataExportEnabled = oldConsume, oldExport })
+	for _, entry := range []struct {
+		ref     string
+		tracked bool
+		quota   int
+		micros  int64
+	}{{ref, false, 5, 250100000}, {ref, true, 11, 250200000}, {"22222222-2222-4222-8222-222222222222", true, 31, 250300000}} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Set("model_billing_context_ref", entry.ref)
+		c.Set("model_billing_policy_epoch", "7")
+		c.Set("model_billing_request_started_at", int64(250))
+		c.Set("model_billing_request_started_at_us", entry.micros)
+		c.Set("managed_spending_metered", entry.tracked)
+		model.RecordConsumeLog(c, 7, model.RecordConsumeLogParams{TokenId: 13, ModelName: "model", Quota: entry.quota})
+	}
+	metered := httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(metered)
+	c.Request = httptest.NewRequest("GET", "/api/log/stat?type=2&user_id=7&token_id=13&billing_context_ref="+ref+"&policy_epoch=7&start_timestamp=250&end_timestamp=250", nil)
+	GetLogsStat(c)
+	require.Equal(t, http.StatusOK, metered.Code)
+	var result struct{ Data model.Stat }
+	require.NoError(t, common.Unmarshal(metered.Body.Bytes(), &result))
+	assert.Equal(t, 16, result.Data.Quota)
+	assert.Equal(t, new(int64(11)), result.Data.ManagedSpendingQuota)
+	entries, _, err = model.GetAllLogs(logFilterFromQuery(c, true), 0, 100)
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+	assert.EqualValues(t, 250200000, entries[0].RequestStartedAtUs)
+	assert.EqualValues(t, 250100000, entries[1].RequestStartedAtUs)
 }
 
 func TestNativeBillingStatSeparatesPolicyContextsAfterRename(t *testing.T) {

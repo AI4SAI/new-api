@@ -1480,7 +1480,13 @@ func CleanupSubscriptionPreConsumeRecords(olderThanSeconds int64) (int64, error)
 	}
 	cutoff := GetDBTimestamp() - olderThanSeconds
 	res := DB.Where("updated_at < ?", cutoff).Delete(&SubscriptionPreConsumeRecord{})
-	return res.RowsAffected, res.Error
+	if res.Error != nil {
+		return res.RowsAffected, res.Error
+	}
+	managedCutoff := min(cutoff, GetDBTimestamp()-int64(managedWalletReceiptWindow.Seconds()))
+	managed := DB.Where("updated_at < ? AND (status = ? OR (status = ? AND log_confirmed = ?))",
+		managedCutoff, ManagedSpendingRefunded, ManagedSpendingSettled, true).Delete(&ManagedSpendingRequest{})
+	return res.RowsAffected + managed.RowsAffected, managed.Error
 }
 
 type SubscriptionPlanInfo struct {

@@ -98,37 +98,54 @@ func calcViolationFeeQuota(amount, groupRatio float64) int {
 	return quota
 }
 
-// ChargeViolationFeeIfNeeded charges an additional fee after the normal flow finishes (including refund).
-// It uses Grok fee settings as the fee policy.
-func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, apiErr *types.NewAPIError) bool {
+func violationFeeForRequest(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, apiErr *types.NewAPIError) int {
 	if ctx == nil || relayInfo == nil || apiErr == nil {
-		return false
+		return 0
 	}
 	// DeepSeek Search/Fetch charge only successful results, including when a
 	// safety refusal happens to contain a Grok violation marker.
 	if relayInfo.RelayFormat == types.RelayFormatDeepSeekTools {
-		return false
+		return 0
 	}
-	//if relayInfo.IsPlayground {
-	//	return false
-	//}
 	if !shouldChargeViolationFee(apiErr) {
-		return false
+		return 0
 	}
 
 	settings := model_setting.GetGrokSettings()
 	if settings == nil || !settings.ViolationDeductionEnabled {
-		return false
+		return 0
 	}
+	return calcViolationFeeQuota(settings.ViolationDeductionAmount, relayInfo.PriceData.GroupRatioInfo.GroupRatio)
+}
 
-	groupRatio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
-	feeQuota := calcViolationFeeQuota(settings.ViolationDeductionAmount, groupRatio)
+// A chargeable failed wallet request has one terminal outcome. The fees of
+// legacy funding sources still follow their existing refund and charge path.
+func FinishFailedRequestBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, apiErr *types.NewAPIError) {
+	feeQuota := violationFeeForRequest(ctx, relayInfo, apiErr)
+	session, managed := relayInfo.Billing.(*BillingSession)
+	if relayInfo.Billing != nil && !(managed && session.managedWallet != nil && feeQuota > 0) {
+		relayInfo.Billing.Refund(ctx)
+	}
+	chargeViolationFee(ctx, relayInfo, apiErr, feeQuota)
+}
+
+func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, apiErr *types.NewAPIError) bool {
+	return chargeViolationFee(ctx, relayInfo, apiErr, violationFeeForRequest(ctx, relayInfo, apiErr))
+}
+
+func chargeViolationFee(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, apiErr *types.NewAPIError, feeQuota int) bool {
 	if feeQuota <= 0 {
 		return false
 	}
 
-	if err := PostConsumeQuota(relayInfo, feeQuota, 0, true); err != nil {
-		logger.LogError(ctx, common.LogText("failed to charge violation fee: %s", err.Error()))
+	var chargeErr error
+	if session, ok := relayInfo.Billing.(*BillingSession); ok && session.managedWallet != nil {
+		chargeErr = SettleBilling(ctx, relayInfo, feeQuota)
+	} else {
+		chargeErr = PostConsumeQuota(relayInfo, feeQuota, 0, true)
+	}
+	if chargeErr != nil {
+		logger.LogError(ctx, common.LogText("failed to charge violation fee: %s", chargeErr.Error()))
 		return false
 	}
 
@@ -144,8 +161,8 @@ func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayIn
 		"violation_fee":        true,
 		"violation_fee_code":   string(types.ErrorCodeViolationFeeGrokCSAM),
 		"fee_quota":            feeQuota,
-		"base_amount":          settings.ViolationDeductionAmount,
-		"group_ratio":          groupRatio,
+		"base_amount":          model_setting.GetGrokSettings().ViolationDeductionAmount,
+		"group_ratio":          relayInfo.PriceData.GroupRatioInfo.GroupRatio,
 		"status_code":          apiErr.StatusCode,
 		"upstream_error_type":  oai.Type,
 		"upstream_error_code":  fmt.Sprintf("%v", oai.Code),

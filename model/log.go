@@ -3,6 +3,8 @@ package model
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -60,8 +62,9 @@ func sanitizeClickHouseLikePattern(input string) (string, error) {
 
 type Log struct {
 	Id                     int               `json:"id" gorm:"index:idx_created_at_id,priority:2;index:idx_user_id_id,priority:2;index:idx_model_usage_completion,priority:3;index:idx_log_managed_subject,priority:3"`
-	UserId                 int               `json:"user_id" gorm:"index;index:idx_user_id_id,priority:1;index:idx_model_usage_period,priority:1;index:idx_model_usage_completion,priority:1;index:idx_model_usage_observed,priority:1;index:idx_log_managed_subject,priority:1;index:idx_log_managed_subject_time,priority:1"`
+	UserId                 int               `json:"user_id" gorm:"index;index:idx_user_id_id,priority:1;index:idx_model_usage_period,priority:1;index:idx_model_usage_completion,priority:1;index:idx_model_usage_observed,priority:1;index:idx_model_receipt_updated,priority:1;index:idx_log_managed_subject,priority:1;index:idx_log_managed_subject_time,priority:1"`
 	CreatedAt              int64             `json:"created_at" gorm:"bigint;index:idx_created_at_id,priority:1;index:idx_created_at_type;index:idx_model_usage_observed,priority:3;index:idx_log_managed_subject_time,priority:3"`
+	ReceiptUpdatedAt       *int64            `json:"receipt_updated_at,omitempty" gorm:"type:bigint;index:idx_model_receipt_updated,priority:3"`
 	Type                   int               `json:"type" gorm:"index:idx_created_at_type"`
 	Content                string            `json:"content"`
 	Username               string            `json:"username" gorm:"index;index:index_username_model_name,priority:2;default:''"`
@@ -76,13 +79,16 @@ type Log struct {
 	ChannelName            string            `json:"channel_name" gorm:"->"`
 	TokenId                int               `json:"token_id" gorm:"default:0;index"`
 	ManagedSubjectRef      string            `json:"managed_subject_ref,omitempty" gorm:"type:varchar(128);not null;default:'';index:idx_log_managed_subject,priority:2;index:idx_log_managed_subject_time,priority:2"`
-	BillingContextRef      string            `json:"billing_context_ref,omitempty" gorm:"type:varchar(36);index;index:idx_model_usage_period,priority:2;index:idx_model_usage_completion,priority:2;index:idx_model_usage_observed,priority:2"`
+	BillingContextRef      string            `json:"billing_context_ref,omitempty" gorm:"type:varchar(36);index;index:idx_model_usage_period,priority:2;index:idx_model_usage_completion,priority:2;index:idx_model_usage_observed,priority:2;index:idx_model_receipt_updated,priority:2"`
 	BillingPolicyEpoch     string            `json:"policy_epoch,omitempty" gorm:"type:varchar(20);not null;default:'';index:idx_model_usage_period,priority:3"`
 	RequestStartedAt       int64             `json:"request_started_at,omitempty" gorm:"not null;default:0;index:idx_model_usage_period,priority:4"`
+	RequestStartedAtUs     int64             `json:"request_started_at_us,omitempty" gorm:"column:request_started_at_us"`
+	ManagedSpendingMetered bool              `json:"managed_spending_metered,omitempty"`
 	BillingProduct         string            `json:"billing_product,omitempty" gorm:"type:varchar(256)"`
 	Group                  string            `json:"group" gorm:"index"`
 	Ip                     string            `json:"ip" gorm:"index;default:''"`
 	RequestId              string            `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
+	ManagedRequestRef      *string           `json:"-" gorm:"type:char(64);uniqueIndex"`
 	UpstreamRequestId      string            `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);index:idx_logs_upstream_request_id;default:''"`
 	Other                  string            `json:"other"`
 	Metering               *LogTokenMetering `json:"metering,omitempty" gorm:"-"`
@@ -115,11 +121,225 @@ func ensureLogRequestId(log *Log) {
 func createLog(log *Log) error {
 	ensureLogRequestId(log)
 	if log.Type == LogTypeConsume {
-		metering := log.TokenMetering()
-		log.MeteredInputTokens, log.MeteredCacheReadTokens, log.MeteredOutputTokens =
-			metering.InputTokens, metering.CacheReadTokens, metering.OutputTokens
+		log.setTokenMetering()
 	}
-	return LOG_DB.Create(log).Error
+	// ClickHouse and ordinary historical logs do not participate in the
+	// relational managed request receipt protocol.
+	return LOG_DB.Omit("ManagedRequestRef").Create(log).Error
+}
+
+func (log *Log) setTokenMetering() {
+	metering := log.TokenMetering()
+	log.MeteredInputTokens, log.MeteredCacheReadTokens, log.MeteredOutputTokens =
+		metering.InputTokens, metering.CacheReadTokens, metering.OutputTokens
+}
+
+// PersistConsumeLogReceipt publishes a settled managed request to its log DB.
+// The independent unique key also fences an INSERT whose commit reply was lost.
+func PersistConsumeLogReceipt(entry *Log) (created bool, err error) {
+	if entry == nil || entry.UserId <= 0 || entry.TokenId <= 0 || entry.Type != LogTypeConsume ||
+		entry.RequestId == "" || len(entry.RequestId) > 64 || entry.BillingContextRef == "" || entry.Quota < 0 {
+		return false, ErrModelExecutionInvalid
+	}
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		return false, errors.New("managed wallet receipts require relational log storage")
+	}
+	if !entry.includeRequestStart(0, 0) {
+		return false, ErrModelExecutionConflict
+	}
+	ref := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%d/%d/%s/%s",
+		entry.UserId, entry.TokenId, entry.BillingContextRef, entry.RequestId))))
+	entry.ManagedRequestRef = &ref
+	entry.setTokenMetering()
+	err = LOG_DB.Transaction(func(tx *gorm.DB) error {
+		var existing []Log
+		// Old log rows lack the managed reference. Keep the original ID when the
+		// same wallet request already produced exactly one consumption row.
+		scope := lockForUpdate(tx).Where("user_id = ? AND token_id = ? AND billing_context_ref = ? AND request_id = ? AND type = ?",
+			entry.UserId, entry.TokenId, entry.BillingContextRef, entry.RequestId, LogTypeConsume)
+		if err := scope.Limit(2).Find(&existing).Error; err != nil {
+			return err
+		}
+		if len(existing) == 0 {
+			row := *entry
+			row.Id = 0
+			published := common.GetTimestamp()
+			row.ReceiptUpdatedAt = &published
+			if err := tx.Create(&row).Error; err != nil {
+				return err
+			}
+			entry.Id, entry.ReceiptUpdatedAt, created = row.Id, row.ReceiptUpdatedAt, true
+			return nil
+		}
+		if len(existing) != 1 || !entry.includeRequestStart(existing[0].RequestStartedAt, existing[0].RequestStartedAtUs) ||
+			!sameManagedCharge(&existing[0], entry) ||
+			existing[0].ManagedRequestRef != nil && *existing[0].ManagedRequestRef != ref {
+			return ErrModelExecutionConflict
+		}
+		row := existing[0]
+		entry.Id, entry.CreatedAt, entry.ReceiptUpdatedAt = row.Id, row.CreatedAt, row.ReceiptUpdatedAt
+		changes := make(map[string]any)
+		if row.ManagedRequestRef == nil {
+			changes["managed_request_ref"] = ref
+		}
+		if row.RequestStartedAt != entry.RequestStartedAt || row.RequestStartedAtUs != entry.RequestStartedAtUs {
+			changes["request_started_at"], changes["request_started_at_us"] = entry.RequestStartedAt, entry.RequestStartedAtUs
+		}
+		if entry.ManagedSpendingMetered && !row.ManagedSpendingMetered {
+			changes["managed_spending_metered"] = true
+		}
+		// Source recovery can publish the price and identity before the normal
+		// relay writer supplies the original provider and metering detail.
+		if !row.hasManagedUsageDetails() && entry.hasManagedUsageDetails() {
+			changes["other"], changes["content"], changes["channel_id"] = entry.Other, entry.Content, entry.ChannelId
+			changes["prompt_tokens"], changes["completion_tokens"] = entry.PromptTokens, entry.CompletionTokens
+			changes["metered_input_tokens"], changes["metered_cache_read_tokens"], changes["metered_output_tokens"] =
+				entry.MeteredInputTokens, entry.MeteredCacheReadTokens, entry.MeteredOutputTokens
+			changes["use_time"], changes["is_stream"], changes["group"] = entry.UseTime, entry.IsStream, entry.Group
+			changes["ip"], changes["username"], changes["token_name"] = entry.Ip, entry.Username, entry.TokenName
+		}
+		if row.UpstreamRequestId == "" && entry.UpstreamRequestId != "" {
+			changes["upstream_request_id"] = entry.UpstreamRequestId
+		}
+		if len(changes) == 0 {
+			return nil
+		}
+		published := common.GetTimestamp()
+		if row.ReceiptUpdatedAt != nil {
+			published = max(published, *row.ReceiptUpdatedAt)
+		}
+		entry.ReceiptUpdatedAt = &published
+		changes["receipt_updated_at"] = published
+		return tx.Model(&Log{}).Where("id = ?", row.Id).Updates(changes).Error
+	})
+	if err == nil {
+		return created, nil
+	}
+	if errors.Is(err, ErrModelExecutionConflict) {
+		return false, err
+	}
+	// Read outside the failed transaction. A duplicate or lost commit reply
+	// succeeds only if the original write contains the requested facts.
+	var stored Log
+	if readErr := LOG_DB.Where("managed_request_ref = ?", ref).Take(&stored).Error; readErr == nil && sameManagedCharge(&stored, entry) &&
+		(entry.RequestStartedAt == 0 || entry.RequestStartedAt == stored.RequestStartedAt) &&
+		(entry.RequestStartedAtUs == 0 || entry.RequestStartedAtUs == stored.RequestStartedAtUs) &&
+		(!entry.ManagedSpendingMetered || stored.ManagedSpendingMetered) &&
+		(!entry.hasManagedUsageDetails() || stored.hasManagedUsageDetails()) && (entry.UpstreamRequestId == "" || stored.UpstreamRequestId == entry.UpstreamRequestId) {
+		entry.Id, entry.CreatedAt, entry.ReceiptUpdatedAt = stored.Id, stored.CreatedAt, stored.ReceiptUpdatedAt
+		return false, nil
+	}
+	return false, err
+}
+
+func (log *Log) hasManagedUsageDetails() bool {
+	return log.Other != "" || log.ChannelId != 0 || log.PromptTokens != 0 || log.CompletionTokens != 0
+}
+
+// Older receipts may lack either precision. Only the original request can add
+// a clock reading, and its seconds and microseconds must agree.
+func (log *Log) includeRequestStart(seconds, micros int64) bool {
+	if log.RequestStartedAt < 0 || log.RequestStartedAtUs < 0 || seconds < 0 || micros < 0 ||
+		seconds != 0 && log.RequestStartedAt != 0 && seconds != log.RequestStartedAt ||
+		micros != 0 && log.RequestStartedAtUs != 0 && micros != log.RequestStartedAtUs {
+		return false
+	}
+	micros = cmp.Or(log.RequestStartedAtUs, micros)
+	seconds = cmp.Or(log.RequestStartedAt, seconds, micros/1_000_000)
+	if micros > 0 && seconds != micros/1_000_000 {
+		return false
+	}
+	log.RequestStartedAt, log.RequestStartedAtUs = seconds, micros
+	return true
+}
+
+func sameManagedCharge(stored, entry *Log) bool {
+	return stored.UserId == entry.UserId && stored.TokenId == entry.TokenId && stored.BillingContextRef == entry.BillingContextRef &&
+		stored.RequestId == entry.RequestId && stored.Type == LogTypeConsume && stored.Quota == entry.Quota &&
+		stored.ManagedSubjectRef == entry.ManagedSubjectRef && stored.BillingPolicyEpoch == entry.BillingPolicyEpoch &&
+		cmp.Or(stored.BillingProduct, stored.ModelName) == cmp.Or(entry.BillingProduct, entry.ModelName) &&
+		(stored.UpstreamRequestId == "" || entry.UpstreamRequestId == "" || stored.UpstreamRequestId == entry.UpstreamRequestId)
+}
+
+// StoreManagedSpendingLog binds a relay receipt back to its atomic wallet
+// settlement. Recovery passes nil to publish the facts saved with the charge.
+func StoreManagedSpendingLog(target ManagedSpendingTarget, requestID string, entry *Log) (bool, error) {
+	var request *ManagedSpendingRequest
+	var source Log
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var err error
+		request, err = readManagedWalletRequest(lockForUpdate(tx), target, requestID)
+		if err != nil {
+			return err
+		}
+		if request.Status != ManagedSpendingSettled {
+			return ErrModelExecutionConflict
+		}
+		if entry == nil && request.LogConfirmed {
+			return nil
+		}
+		if err := common.UnmarshalJsonStr(request.LogPayload, &source); err != nil {
+			return err
+		}
+		if source.UserId != target.UserID || source.TokenId != target.TokenID || source.BillingContextRef != target.BillingContextRef ||
+			source.RequestId != requestID || source.Type != LogTypeConsume || source.Quota != request.ChargedQuota {
+			return ErrModelExecutionConflict
+		}
+		if entry == nil {
+			return nil
+		}
+		// Missing attribution can only come from the original wallet settlement.
+		entry.ManagedSubjectRef = cmp.Or(entry.ManagedSubjectRef, source.ManagedSubjectRef)
+		entry.BillingPolicyEpoch = cmp.Or(entry.BillingPolicyEpoch, source.BillingPolicyEpoch)
+		if !entry.includeRequestStart(source.RequestStartedAt, source.RequestStartedAtUs) {
+			return ErrModelExecutionConflict
+		}
+		entry.BillingProduct = cmp.Or(entry.BillingProduct, source.BillingProduct)
+		entry.ModelName = cmp.Or(entry.ModelName, source.ModelName)
+		if !sameManagedCharge(&source, entry) {
+			return ErrModelExecutionConflict
+		}
+		newDetails := !source.hasManagedUsageDetails() && entry.hasManagedUsageDetails()
+		newUpstreamID := source.UpstreamRequestId == "" && entry.UpstreamRequestId != ""
+		newRequestTime := source.RequestStartedAt != entry.RequestStartedAt || source.RequestStartedAtUs != entry.RequestStartedAtUs
+		if !newDetails && !newUpstreamID && !newRequestTime {
+			return nil
+		}
+		if newDetails {
+			entry.ManagedSpendingMetered, entry.CreatedAt = source.ManagedSpendingMetered, source.CreatedAt
+			entry.Username, entry.TokenName = cmp.Or(entry.Username, source.Username), cmp.Or(entry.TokenName, source.TokenName)
+			entry.UpstreamRequestId = cmp.Or(entry.UpstreamRequestId, source.UpstreamRequestId)
+			source = *entry
+		} else if newUpstreamID {
+			source.UpstreamRequestId = entry.UpstreamRequestId
+		}
+		source.RequestStartedAt, source.RequestStartedAtUs = entry.RequestStartedAt, entry.RequestStartedAtUs
+		// Keep details across a log database outage and process exit. A replay
+		// of the earlier, minimal payload must not acknowledge this version.
+		payload, err := common.Marshal(source)
+		if err != nil {
+			return err
+		}
+		request.LogPayload, request.LogConfirmed = string(payload), false
+		return tx.Model(request).Updates(map[string]any{"log_payload": request.LogPayload, "log_confirmed": false}).Error
+	})
+	if err != nil || entry == nil && request.LogConfirmed {
+		return false, err
+	}
+	created, err := PersistConsumeLogReceipt(&source)
+	if err == nil && entry != nil {
+		*entry = source
+	}
+	if err != nil || request.LogConfirmed {
+		return created, err
+	}
+	err = DB.Model(request).Where("log_payload = ?", request.LogPayload).UpdateColumn("log_confirmed", true).Error
+	return created, err
+}
+
+func RecoverManagedWalletLog(target ManagedSpendingTarget, requestID string) error {
+	_, err := StoreManagedSpendingLog(target, requestID, nil)
+	return err
 }
 
 func clickHouseLogOrder(prefix string) string {
@@ -153,7 +373,8 @@ func formatUserLog(log *Log, tokenVisibility ...map[int]TokenLogVisibility) {
 		log.Content, log.Ip, log.Username = "", "", ""
 		log.ChannelId = 0
 		log.RequestId, log.UpstreamRequestId, log.BillingContextRef = "", "", ""
-		log.BillingPolicyEpoch, log.RequestStartedAt = "", 0
+		log.BillingPolicyEpoch, log.RequestStartedAt, log.RequestStartedAtUs = "", 0, 0
+		log.ManagedSpendingMetered = false
 		visibility = logOtherVisibilityDelegated
 	}
 	log.ChannelName = ""
@@ -385,9 +606,10 @@ type RecordConsumeLogParams struct {
 	Other            *LogOther         `json:"other"`
 }
 
-func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams) {
-	if !common.LogConsumeEnabled {
-		return
+func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams) (*Log, error) {
+	managedRequestID := c.GetString("managed_spending_request_id")
+	if !common.LogConsumeEnabled && managedRequestID == "" {
+		return nil, nil
 	}
 	logger.LogInfo(c, common.LogText("record consume log: userId=%d, params=%s", userId, common.GetJsonString(params)))
 	username := c.GetString("username")
@@ -405,26 +627,28 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		}
 	}
 	log := &Log{
-		UserId:             userId,
-		Username:           username,
-		CreatedAt:          createdAt,
-		Type:               LogTypeConsume,
-		Content:            content,
-		PromptTokens:       params.PromptTokens,
-		CompletionTokens:   params.CompletionTokens,
-		TokenName:          params.TokenName,
-		ModelName:          params.ModelName,
-		Quota:              params.Quota,
-		ChannelId:          params.ChannelId,
-		TokenId:            params.TokenId,
-		ManagedSubjectRef:  c.GetString("managed_subject_ref"),
-		BillingContextRef:  c.GetString("model_billing_context_ref"),
-		BillingPolicyEpoch: c.GetString("model_billing_policy_epoch"),
-		RequestStartedAt:   c.GetInt64("model_billing_request_started_at"),
-		BillingProduct:     c.GetString("model_billing_product"),
-		UseTime:            params.UseTimeSeconds,
-		IsStream:           params.IsStream,
-		Group:              params.Group,
+		UserId:                 userId,
+		Username:               username,
+		CreatedAt:              createdAt,
+		Type:                   LogTypeConsume,
+		Content:                content,
+		PromptTokens:           params.PromptTokens,
+		CompletionTokens:       params.CompletionTokens,
+		TokenName:              params.TokenName,
+		ModelName:              params.ModelName,
+		Quota:                  params.Quota,
+		ChannelId:              params.ChannelId,
+		TokenId:                params.TokenId,
+		ManagedSubjectRef:      c.GetString("managed_subject_ref"),
+		BillingContextRef:      c.GetString("model_billing_context_ref"),
+		BillingPolicyEpoch:     c.GetString("model_billing_policy_epoch"),
+		RequestStartedAt:       c.GetInt64("model_billing_request_started_at"),
+		RequestStartedAtUs:     c.GetInt64("model_billing_request_started_at_us"),
+		ManagedSpendingMetered: c.GetBool("managed_spending_metered"),
+		BillingProduct:         c.GetString("model_billing_product"),
+		UseTime:                params.UseTimeSeconds,
+		IsStream:               params.IsStream,
+		Group:                  params.Group,
 		Ip: func() string {
 			if needRecordIp {
 				return c.ClientIP()
@@ -435,11 +659,22 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		UpstreamRequestId: upstreamRequestId,
 		Other:             otherStr,
 	}
-	err := createLog(log)
+	created := true
+	var err error
+	if managedRequestID != "" {
+		log.RequestId = managedRequestID
+		target := ManagedSpendingTarget{UserID: userId, TokenID: params.TokenId, BillingContextRef: log.BillingContextRef}
+		created, err = StoreManagedSpendingLog(target, managedRequestID, log)
+	} else {
+		err = createLog(log)
+	}
 	if err != nil {
 		logger.LogError(c, common.LogText("failed to record log: %s", err.Error()))
+		if managedRequestID != "" {
+			return nil, err
+		}
 	}
-	if common.DataExportEnabled {
+	if common.DataExportEnabled && created {
 		var cacheReadTokens, cacheCreationTokens int
 		if other != nil {
 			cacheReadTokens, _ = other.public["cache_tokens"].(int)
@@ -462,6 +697,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 			NodeName:            common.NodeName,
 		})
 	}
+	return log, err
 }
 
 type RecordTaskBillingLogParams struct {
@@ -794,20 +1030,23 @@ type ModelUsageActivity struct {
 // requests or their financial amounts to the control plane. Completion overlap
 // catches ordinary out-of-order commits; request start can be arbitrarily old.
 func CompletedModelUsage(ctx context.Context, userID, tokenID int, bindingRef string,
-	afterLogID, pageAfterLogID, completedSince int64, limit int) ([]ModelUsageActivity, int64, bool, error) {
+	afterLogID, pageAfterLogID, completedSince int64, limit int, includeCompletionPeriods ...bool) ([]ModelUsageActivity, int64, bool, error) {
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return nil, 0, false, fmt.Errorf("model usage collection requires relational log identifiers")
 	}
 	query := LOG_DB.WithContext(ctx).Model(&Log{}).Where(
-		"user_id = ? AND token_id = ? AND billing_context_ref = ? AND type = ? AND billing_policy_epoch <> '' AND id > ?",
+		"user_id = ? AND token_id = ? AND billing_context_ref = ? AND type = ? AND id > ?",
 		userID, tokenID, bindingRef, LogTypeConsume, pageAfterLogID)
+	if len(includeCompletionPeriods) == 0 || !includeCompletionPeriods[0] {
+		query = query.Where("billing_policy_epoch <> ''")
+	}
 	if completedSince > 0 {
-		query = query.Where("(id > ? OR created_at >= ?)", afterLogID, completedSince)
+		query = query.Where("(id > ? OR created_at >= ? OR receipt_updated_at >= ?)", afterLogID, completedSince, completedSince)
 	} else {
 		query = query.Where("id > ?", afterLogID)
 	}
 	var logs []Log
-	if err := query.Select("id, billing_policy_epoch, billing_product, model_name, request_started_at").
+	if err := query.Select("id, billing_policy_epoch, billing_product, model_name, request_started_at, created_at").
 		Order("id").Limit(limit + 1).Find(&logs).Error; err != nil {
 		return nil, 0, false, err
 	}
@@ -826,13 +1065,17 @@ func CompletedModelUsage(ctx context.Context, userID, tokenID int, bindingRef st
 		if product == "" {
 			product = entry.ModelName
 		}
-		key := activityKey{entry.BillingPolicyEpoch, product, entry.RequestStartedAt / 3600}
+		period := entry.RequestStartedAt
+		if entry.BillingPolicyEpoch == "" {
+			period = entry.CreatedAt
+		}
+		key := activityKey{entry.BillingPolicyEpoch, product, period / 3600}
 		group, exists := groups[key]
 		if !exists {
-			group = ModelUsageActivity{entry.BillingPolicyEpoch, product, entry.RequestStartedAt, entry.RequestStartedAt}
+			group = ModelUsageActivity{entry.BillingPolicyEpoch, product, period, period}
 		} else {
-			group.FromTimestamp = min(group.FromTimestamp, entry.RequestStartedAt)
-			group.ToTimestamp = max(group.ToTimestamp, entry.RequestStartedAt)
+			group.FromTimestamp = min(group.FromTimestamp, period)
+			group.ToTimestamp = max(group.ToTimestamp, period)
 		}
 		groups[key] = group
 		next = int64(entry.Id)
@@ -855,6 +1098,7 @@ func CompletedModelUsage(ctx context.Context, userID, tokenID int, bindingRef st
 
 type Stat struct {
 	Quota                int    `json:"quota"`
+	ManagedSpendingQuota *int64 `json:"managed_spending_quota,omitempty"`
 	Rpm                  int    `json:"rpm"`
 	Tpm                  int    `json:"tpm"`
 	RequestCount         int64  `json:"request_count"`
@@ -906,11 +1150,14 @@ func (stat *Stat) readMetering(query *gorm.DB) {
 }
 
 func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, nativeIdentity ...LogFilter) (stat Stat, err error) {
-	tx := LOG_DB.Table("logs").Select("COALESCE(sum(quota), 0) quota, COUNT(*) request_count")
+	fields := "COALESCE(sum(quota), 0) quota, COUNT(*) request_count"
+	if len(nativeIdentity) == 1 && nativeIdentity[0].BillingContextRef != nil && *nativeIdentity[0].BillingContextRef != "" {
+		fields += ", COALESCE(SUM(CASE WHEN managed_spending_metered THEN quota ELSE 0 END), 0) managed_spending_quota"
+	}
 	timeColumn := "created_at"
 	if len(nativeIdentity) == 1 && nativeIdentity[0].BillingPolicyEpoch != nil && *nativeIdentity[0].BillingPolicyEpoch != "" {
 		timeColumn = "request_started_at"
-		fields := "COALESCE(sum(quota), 0) quota, COUNT(*) request_count, MIN(request_started_at) request_started_at, MAX(request_started_at) last_request_started_at"
+		fields += ", MIN(request_started_at) request_started_at, MAX(request_started_at) last_request_started_at"
 		if nativeIdentity[0].IncludeMetering {
 			for _, field := range []string{"input_tokens", "cache_read_tokens", "output_tokens"} {
 				column := "metered_" + field
@@ -918,8 +1165,8 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 					column, column, common.MaxWalletQuota, column, field)
 			}
 		}
-		tx = tx.Select(fields)
 	}
+	tx := LOG_DB.Table("logs").Select(fields)
 
 	// 为rpm和tpm创建单独的查询
 	rpmTpmQuery := LOG_DB.Table("logs").Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm")

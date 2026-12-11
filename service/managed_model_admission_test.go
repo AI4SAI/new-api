@@ -48,11 +48,13 @@ func TestManagedModelAdmissionUsesLocalProjectionAndFreezesRequestFacts(t *testi
 			require.Nil(t, AdmitManagedModel(c, "test-model", "request"))
 			assert.Equal(t, "7", c.GetString("model_billing_policy_epoch"))
 			assert.Equal(t, started.Unix(), c.GetInt64("model_billing_request_started_at"))
+			assert.Equal(t, started.UnixMicro(), c.GetInt64("model_billing_request_started_at_us"))
 			c.Set("model_policy_epoch", "8")
 			common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
 			require.Nil(t, AdmitManagedModel(c, "test-model", "request"))
 			assert.Equal(t, "7", c.GetString("model_billing_policy_epoch"))
 			assert.Equal(t, started.Unix(), c.GetInt64("model_billing_request_started_at"))
+			assert.Equal(t, started.UnixMicro(), c.GetInt64("model_billing_request_started_at_us"))
 
 			expired := request(path)
 			expired.Set("model_execution_until", time.Now().Add(-time.Second).Unix())

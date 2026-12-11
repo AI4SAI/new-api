@@ -85,7 +85,11 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 			))
 		}
 
-		if err := relayInfo.Billing.Settle(actualQuota); err != nil {
+		err := relayInfo.Billing.Settle(actualQuota)
+		if session, ok := relayInfo.Billing.(*BillingSession); ok && ctx != nil {
+			ctx.Set("managed_spending_metered", session.managedSpendingSettled.Load())
+		}
+		if err != nil {
 			return err
 		}
 

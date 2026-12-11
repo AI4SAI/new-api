@@ -98,8 +98,6 @@ type responsesWSSession struct {
 	client               *websocket.Conn
 	runner               ResponsesWSRequestRunner
 	request              *http.Request
-	requestID            string
-	nextEventIndex       int
 	workers              sync.WaitGroup
 	closeOnce            sync.Once
 	clientCloseOnce      sync.Once
@@ -133,10 +131,7 @@ type responsesWSSession struct {
 func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner ResponsesWSRequestRunner) *types.NewAPIError {
 	ctx, cancel := context.WithCancel(c.Request.Context())
 	s := &responsesWSSession{ctx: ctx, cancel: cancel, client: client, runner: runner, clientDone: make(chan struct{}),
-		request: c.Request.Clone(ctx), requestID: c.GetString(common.RequestIdKey)}
-	if s.requestID == "" {
-		s.requestID = common.NewRequestId()
-	}
+		request: c.Request.Clone(ctx)}
 	maxMB := appconstant.MaxRequestBodyMB
 	if maxMB <= 0 {
 		maxMB = 128
@@ -190,8 +185,7 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner Res
 			s.sendError(envelope.EventID, streamID, types.NewErrorWithStatusCode(errors.New("another response.create is already in progress on this websocket connection"), types.ErrorCodeInvalidRequest, http.StatusConflict, types.ErrOptionWithSkipRetry()))
 			continue
 		}
-		requestID := fmt.Sprintf("%s-ws-%d", s.requestID, s.nextEventIndex)
-		s.nextEventIndex++
+		requestID := common.NewRequestId()
 		s.workers.Go(func() { s.runRequest(state, message, envelope, streamID, requestID) })
 	}
 }
@@ -331,12 +325,12 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				}
 				billingPrepared = true
 			} else {
+				info.RetryIndex = retry.GetRetry()
 				info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(c, info)
 				if apiErr = service.PrepareTieredBillingForSelectedGroup(c, info); apiErr != nil {
 					return apiErr
 				}
 			}
-			info.RetryIndex = retry.GetRetry()
 			policy.BeginAttempt(channel, info.UsingGroup)
 			var payload []byte
 			payload, apiErr = buildResponsesWSCreatePayload(c, info, create.Request, create.Generate, create.StreamID)

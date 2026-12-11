@@ -6,6 +6,8 @@ import (
 	"github.com/MoeForge/moego/ojson"
 )
 
+const azureWebSearchPriceKey = "bing_web_search"
+
 // azureResponsesToolUsage bills Azure Responses web search by the Bing request
 // count the service reports (tool_usage.web_search.num_requests, $14 per 1,000
 // transactions) under its own key, and silences the web_search_call items:
@@ -22,7 +24,7 @@ func azureResponsesToolUsage(raw []byte) map[string]int {
 		return nil
 	}
 	return map[string]int{
-		"bing_web_search":               int(count.Int()),
+		azureWebSearchPriceKey:          int(count.Int()),
 		dto.BuildInToolWebSearch:        0,
 		dto.BuildInToolWebSearchPreview: 0,
 	}

@@ -51,6 +51,7 @@ func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInf
 
 func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 	info.ConvOptions().WebSearch = encodeWebSearch(info)
+	info.HostedToolPriceKeys = map[string][]string{dto.BuildInToolWebSearch: {zhipuSearchEngine}}
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {

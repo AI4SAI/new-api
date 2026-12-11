@@ -26,6 +26,57 @@ type quotaReplyLossHook struct {
 	before      bool
 }
 
+func TestManagedBalancesUseSQLWithCachedAndBatchedQuota(t *testing.T) {
+	truncateTables(t)
+	resetBatchUpdateTestState(t)
+	useUserCacheMiniRedis(t)
+	common.BatchUpdateEnabled = true
+	ctx := t.Context()
+	user := createReserveTestUser(t, 100)
+	require.NoError(t, DB.Model(&user).Update("model_execution_revision", 1).Error)
+	user.ModelExecutionRevision = 1
+	require.NoError(t, populateUserCache(user))
+	require.NoError(t, common.RDB.HSet(ctx, getUserCacheKey(user.Id), "Quota", 900).Err())
+	quota, err := GetUserQuota(user.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, 100, quota)
+	ok, err := TryReserveUserQuota(user.Id, 150)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	ok, err = TryReserveUserQuota(user.Id, 70)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, IncreaseUserQuota(user.Id, 20, false))
+	require.NoError(t, DecreaseUserQuota(user.Id, 5, false))
+	assert.Equal(t, 45, getUserQuotaFromDB(t, user.Id))
+
+	token := createReserveTestToken(t, 60)
+	ref := common.GetUUID()
+	token.BillingContextRef, token.BillingContextConfirmed = &ref, true
+	require.NoError(t, DB.Model(&token).Updates(map[string]any{"billing_context_ref": ref, "billing_context_confirmed": true}).Error)
+	require.NoError(t, cacheSetTokenForTest(token))
+	require.NoError(t, common.RDB.HSet(ctx, getTokenCacheKey(token.Key), "RemainQuota", 900).Err())
+	ok, err = TryReserveTokenQuota(token.Id, token.Key, 70, true)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	ok, err = TryReserveTokenQuota(token.Id, token.Key, 40, false)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, IncreaseTokenQuota(token.Id, token.Key, 5))
+	require.NoError(t, DecreaseTokenQuota(token.Id, token.Key, 15))
+	require.NoError(t, cacheSetTokenForTest(token))
+	require.NoError(t, common.RDB.HSet(ctx, getTokenCacheKey(token.Key), "RemainQuota", 0).Err())
+	key, err := ValidateUserToken(token.Key)
+	require.NoError(t, err)
+	assert.Equal(t, 10, key.RemainQuota)
+	require.NoError(t, key.Update(TokenQuotaAdjustment{Delta: 15, ExpectedRevision: 0}))
+	batchUpdate()
+	stored := getTokenFromDB(t, token.Id)
+	assert.Equal(t, 25, stored.RemainQuota)
+	assert.Equal(t, 50, stored.UsedQuota)
+	assert.Equal(t, 45, getUserQuotaFromDB(t, user.Id))
+}
+
 func TestMemberSelfEnablePreservesOutstandingQuotaReservation(t *testing.T) {
 	truncateTables(t)
 	resetBatchUpdateTestState(t)
