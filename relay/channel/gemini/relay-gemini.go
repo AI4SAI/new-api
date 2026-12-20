@@ -210,7 +210,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	var grounding geminiGroundingCounter
 	responseText := strings.Builder{}
 
-	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+	if scanErr := helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		var geminiResponse dto.GeminiChatResponse
 		if err := common.UnmarshalJsonStr(data, &geminiResponse); err != nil {
 			streamErr = fmt.Errorf("unmarshal Gemini stream response: %w", err)
@@ -265,7 +265,9 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			streamErr = errors.New("Gemini stream callback stopped")
 			sr.Stop(streamErr)
 		}
-	})
+	}); scanErr != nil {
+		return nil, scanErr
+	}
 	info.StreamStatus.RequireTerminal()
 
 	if !hasBillableUsageMetadata {

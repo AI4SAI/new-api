@@ -1,11 +1,15 @@
 package claude
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -22,6 +26,125 @@ import (
 
 func commonPointer[T any](value T) *T {
 	return &value
+}
+
+func TestClaudeStreamWithoutUpstreamEventsReturnsErrorBeforeSettlement(t *testing.T) {
+	for name, body := range map[string]string{
+		"upstream web page": "<html><body>Model service</body></html>",
+		"empty body":        "",
+		"heartbeat only":    ": keep-alive\n\n",
+		"terminator only":   "data: [DONE]\n\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dst := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(dst)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatClaude, ChannelMeta: &relaycommon.ChannelMeta{}}
+			info.SetEstimatePromptTokens(1200)
+			upstream := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}
+
+			usage, err := ClaudeStreamHandler(c, upstream, info)
+			require.NotNil(t, err)
+			assert.True(t, types.IsSkipRetryError(err), "the upstream already accepted this request")
+			assert.Equal(t, http.StatusBadGateway, err.StatusCode)
+			assert.Nil(t, usage)
+			assert.False(t, c.Writer.Written(), "the controller must still be able to send a 502")
+			assert.Empty(t, dst.Body.String())
+		})
+	}
+}
+
+func TestClaudeStreamDisconnectKeepsTheUpstreamEndDistinct(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		end          string
+		readErr      error
+		drainExpired bool
+		wantEmpty    bool
+	}{
+		{name: "natural EOF", wantEmpty: true},
+		{name: "upstream terminator", end: "data: [DONE]\n", wantEmpty: true},
+		{name: "read failure", readErr: io.ErrUnexpectedEOF},
+		{name: "drain deadline closes reader", drainExpired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			var tail io.Reader = strings.NewReader(tc.end)
+			if tc.readErr != nil {
+				tail = iotest.ErrReader(tc.readErr)
+			}
+			var body io.ReadCloser = io.NopCloser(io.MultiReader(strings.NewReader(": keep-alive\n"), tail))
+			if tc.drainExpired {
+				ctx, cancel = context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+				defer cancel()
+				reader, writer := io.Pipe()
+				defer reader.Close()
+				// No upstream EOF until the local drain deadline closes the body.
+				body = struct {
+					io.Reader
+					io.Closer
+				}{reader, writer}
+			}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil).WithContext(ctx)
+			info := &relaycommon.RelayInfo{DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{}}
+			err := helper.StreamScannerHandler(c, &http.Response{StatusCode: http.StatusOK, Body: body}, info,
+				func(string, *helper.StreamResult) { t.Error("no provider payload expected") })
+			assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+			if tc.wantEmpty {
+				require.NotNil(t, err)
+				assert.Equal(t, http.StatusBadGateway, err.StatusCode)
+				assert.True(t, types.IsSkipRetryError(err))
+			} else {
+				assert.Nil(t, err)
+			}
+		})
+	}
+}
+
+func TestClaudeStreamPreservesUsageWithoutText(t *testing.T) {
+	const start = "data: " + `{"type":"message_start","message":{"id":"msg_1","model":"example","usage":{"input_tokens":17,"output_tokens":1}}}` + "\n\n"
+	const tool = "data: " + `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_1","name":"clock","input":{}}}` + "\n\n" +
+		"data: " + `{"type":"content_block_stop","index":0}` + "\n\n"
+	const end = "data: " + `{"type":"message_delta","delta":{"stop_reason":%q},"usage":{"output_tokens":2}}` + "\n\n" +
+		"data: " + `{"type":"message_stop"}` + "\n\n"
+	for _, tc := range []struct {
+		stop, event  string
+		disconnected bool
+	}{
+		{"end_turn", "", false}, {"tool_use", tool, false}, {"tool_use", tool, true},
+	} {
+		t.Run(fmt.Sprintf("%s/disconnected=%t", tc.stop, tc.disconnected), func(t *testing.T) {
+			dst := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(dst)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			if tc.disconnected {
+				ctx, cancel := context.WithCancel(c.Request.Context())
+				cancel()
+				c.Request = c.Request.WithContext(ctx)
+			}
+			info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatClaude, ChannelMeta: &relaycommon.ChannelMeta{}}
+			info.SetEstimatePromptTokens(1200)
+			upstream := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}},
+				Body: io.NopCloser(strings.NewReader(start + tc.event + fmt.Sprintf(end, tc.stop)))}
+
+			usage, err := ClaudeStreamHandler(c, upstream, info)
+			require.Nil(t, err)
+			require.NotNil(t, usage)
+			assert.Equal(t, 17, usage.PromptTokens)
+			assert.Equal(t, 2, usage.CompletionTokens)
+			if tc.disconnected {
+				assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+				assert.Empty(t, dst.Body.String())
+				return
+			}
+			assert.Contains(t, dst.Body.String(), "message_stop")
+			if tc.event != "" {
+				assert.Contains(t, dst.Body.String(), "tool_use")
+			}
+		})
+	}
 }
 
 func TestClaudeStreamFinalUsageEstimatesOnlyUncountedUsage(t *testing.T) {

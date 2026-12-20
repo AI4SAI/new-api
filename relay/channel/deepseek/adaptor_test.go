@@ -17,6 +17,46 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMessagesViaChat(t *testing.T) {
+	const base = "https://example.test"
+	a := &Adaptor{}
+	info := &relaycommon.RelayInfo{
+		RelayFormat: types.RelayFormatClaude, IsStream: true,
+		ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: base, SupportStreamOptions: true},
+	}
+	request := &dto.ClaudeRequest{Model: "deepseek-flash", Messages: []dto.ClaudeMessage{{Role: "user", Content: "hello"}}}
+	url, err := a.GetRequestURL(info)
+	require.NoError(t, err)
+	assert.Equal(t, base+"/anthropic/v1/messages", url)
+
+	info.ChannelOtherSettings.DeepSeekMessagesViaChat = true
+	_, err = a.GetRequestURL(info) // An unconverted pass-through body cannot be sent to Chat.
+	require.Error(t, err)
+	for _, tc := range []struct{ model, mode, effort, wireMode string }{
+		{"deepseek-flash", "disabled", "", "disabled"},
+		{"deepseek-flash-max", "adaptive", "max", "enabled"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			request.Model = tc.model
+			request.Thinking = &dto.Thinking{Type: tc.mode}
+			info.OriginModelName, info.UpstreamModelName = tc.model, tc.model
+			converted, err := a.ConvertClaudeRequest(nil, info, request)
+			require.NoError(t, err)
+			require.IsType(t, (*dto.GeneralOpenAIRequest)(nil), converted)
+			chat := converted.(*dto.GeneralOpenAIRequest)
+			assert.Equal(t, "deepseek-flash", chat.Model)
+			assert.JSONEq(t, `{"type":"`+tc.wireMode+`"}`, string(chat.THINKING))
+			assert.Equal(t, tc.effort, chat.ReasoningEffort)
+			require.NotNil(t, chat.StreamOptions)
+			assert.True(t, chat.StreamOptions.IncludeUsage)
+			relaycommon.AppendRequestConversionFromRequest(info, chat)
+			url, err := a.GetRequestURL(info)
+			require.NoError(t, err)
+			assert.Equal(t, base+"/v1/chat/completions", url)
+		})
+	}
+}
+
 // The -none/-low/-max tails of deepseek-flash and deepseek-v4-* reach DeepSeek
 // as its own thinking switch and effort in each upstream format, with the base
 // name; a bare name keeps DeepSeek's default, and a blacklisted name is sent

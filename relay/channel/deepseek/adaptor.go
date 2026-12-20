@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/reasoning"
 	"github.com/gin-gonic/gin"
@@ -30,6 +31,20 @@ func (a *Adaptor) ConvertGeminiRequest(*gin.Context, *relaycommon.RelayInfo, *dt
 }
 
 func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, req *dto.ClaudeRequest) (any, error) {
+	if info.ChannelOtherSettings.DeepSeekMessagesViaChat {
+		result, err := service.ConvertRequest(c, info, types.RelayFormatOpenAI, req)
+		if err != nil {
+			return nil, err
+		}
+		chat, ok := result.Value.(*dto.GeneralOpenAIRequest)
+		if !ok {
+			return nil, fmt.Errorf("expected OpenAI chat completions request, got %T", result.Value)
+		}
+		if info.IsStream && info.SupportStreamOptions {
+			chat.StreamOptions = &dto.StreamOptions{IncludeUsage: true}
+		}
+		return a.ConvertOpenAIRequest(c, info, chat)
+	}
 	adaptor := claude.Adaptor{}
 	// A model modifier is rendered into DeepSeek's own thinking and effort
 	// fields below; Anthropic's model rules (budgets, adaptive thinking,
@@ -75,25 +90,28 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 	fimBaseUrl := info.ChannelBaseUrl
-	switch info.RelayFormat {
-	case types.RelayFormatClaude:
-		return fmt.Sprintf("%s/anthropic/v1/messages", info.ChannelBaseUrl), nil
+	if info.RelayFormat == types.RelayFormatClaude {
+		if !info.ChannelOtherSettings.DeepSeekMessagesViaChat {
+			return fmt.Sprintf("%s/anthropic/v1/messages", info.ChannelBaseUrl), nil
+		}
+		if info.GetFinalRequestRelayFormat() == types.RelayFormatClaude {
+			return "", errors.New("DeepSeek Messages via Chat cannot forward a pass-through Messages body")
+		}
+	}
+	if !strings.HasSuffix(info.ChannelBaseUrl, "/beta") {
+		fimBaseUrl += "/beta"
+	}
+	switch info.RelayMode {
+	case constant.RelayModeCompletions:
+		return fmt.Sprintf("%s/completions", fimBaseUrl), nil
+	case constant.RelayModeResponses:
+		return fmt.Sprintf("%s/responses", info.ChannelBaseUrl), nil
+	case constant.RelayModeToolsSearch:
+		return fmt.Sprintf("%s/v1/tools/search", info.ChannelBaseUrl), nil
+	case constant.RelayModeToolsFetch:
+		return fmt.Sprintf("%s/v1/tools/fetch", info.ChannelBaseUrl), nil
 	default:
-		if !strings.HasSuffix(info.ChannelBaseUrl, "/beta") {
-			fimBaseUrl += "/beta"
-		}
-		switch info.RelayMode {
-		case constant.RelayModeCompletions:
-			return fmt.Sprintf("%s/completions", fimBaseUrl), nil
-		case constant.RelayModeResponses:
-			return fmt.Sprintf("%s/responses", info.ChannelBaseUrl), nil
-		case constant.RelayModeToolsSearch:
-			return fmt.Sprintf("%s/v1/tools/search", info.ChannelBaseUrl), nil
-		case constant.RelayModeToolsFetch:
-			return fmt.Sprintf("%s/v1/tools/fetch", info.ChannelBaseUrl), nil
-		default:
-			return fmt.Sprintf("%s/v1/chat/completions", info.ChannelBaseUrl), nil
-		}
+		return fmt.Sprintf("%s/v1/chat/completions", info.ChannelBaseUrl), nil
 	}
 }
 
@@ -126,7 +144,7 @@ func applyDeepSeekV4OpenAIThinkingSuffix(info *relaycommon.RelayInfo, request *d
 	if info != nil && info.ChannelMeta != nil && info.UpstreamModelName != "" {
 		modelName = info.UpstreamModelName
 	}
-	baseModel, thinkingType, effort, ok := deepSeekThinking(info, modelName)
+	baseModel, thinkingType, effort, ok := deepSeekThinking(info, modelName, request.ReasoningConversion)
 	if !ok {
 		return nil
 	}
@@ -157,7 +175,7 @@ func applyDeepSeekV4ClaudeThinkingSuffix(info *relaycommon.RelayInfo, request *d
 	if info != nil && info.ChannelMeta != nil && info.UpstreamModelName != "" {
 		modelName = info.UpstreamModelName
 	}
-	baseModel, thinkingType, effort, ok := deepSeekThinking(info, modelName)
+	baseModel, thinkingType, effort, ok := deepSeekThinking(info, modelName, nil)
 	if !ok {
 		return nil
 	}
@@ -215,7 +233,7 @@ func applyDeepSeekV4ResponsesThinkingSuffix(info *relaycommon.RelayInfo, request
 	if info != nil && info.ChannelMeta != nil && info.UpstreamModelName != "" {
 		modelName = info.UpstreamModelName
 	}
-	baseModel, thinkingType, effort, ok := deepSeekThinking(info, modelName)
+	baseModel, thinkingType, effort, ok := deepSeekThinking(info, modelName, nil)
 	if !ok {
 		if info != nil && request.Reasoning != nil {
 			info.SetReasoningEffort(request.Reasoning.Effort)
@@ -245,12 +263,16 @@ func applyDeepSeekV4ResponsesThinkingSuffix(info *relaycommon.RelayInfo, request
 // -none/-low/-max tail, which is still stripped from the name. A budget maps
 // to an effort as on other effort-only targets; thinking on or adaptive leaves
 // the effort to DeepSeek's default.
-func deepSeekThinking(info *relaycommon.RelayInfo, modelName string) (baseModel string, thinkingType string, effort string, ok bool) {
+func deepSeekThinking(info *relaycommon.RelayInfo, modelName string, converted *dto.ReasoningConversionState) (baseModel string, thinkingType string, effort string, ok bool) {
 	baseModel = modelName
 	if !model_setting.ShouldPreserveThinkingSuffix(modelName) && (info == nil || !model_setting.ShouldPreserveThinkingSuffix(info.OriginModelName)) {
 		baseModel, thinkingType, effort, ok = reasoning.ParseDeepSeekV4ThinkingSuffix(modelName)
 	}
 	state := info.ReasoningState()
+	if state == nil && !ok {
+		// A converted Messages body carries reasoning intent even without a model modifier.
+		state = converted
+	}
 	if state == nil {
 		return baseModel, thinkingType, effort, ok
 	}
@@ -288,14 +310,12 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 }
 
 func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
-	switch info.RelayFormat {
-	case types.RelayFormatClaude:
+	if info.RelayFormat == types.RelayFormatClaude && !info.ChannelOtherSettings.DeepSeekMessagesViaChat {
 		adaptor := claude.Adaptor{}
 		return adaptor.DoResponse(c, resp, info)
-	default:
-		adaptor := openai.Adaptor{}
-		return adaptor.DoResponse(c, resp, info)
 	}
+	adaptor := openai.Adaptor{}
+	return adaptor.DoResponse(c, resp, info)
 }
 
 func (a *Adaptor) GetModelList() []string {
