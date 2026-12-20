@@ -265,7 +265,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 	}
 
-	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+	if scanErr := helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if streamErr != nil {
 			stopStream(sr, streamErr)
 			return
@@ -316,7 +316,9 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 				return
 			}
 		}
-	})
+	}); scanErr != nil {
+		return nil, scanErr
+	}
 	if info.RequireConfirmedStreamUsage && confirmedUsage == nil {
 		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
 	}

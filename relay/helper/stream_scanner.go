@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -211,11 +212,15 @@ func (w *streamResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult)) {
+func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult)) *types.NewAPIError {
 
 	if resp == nil || dataHandler == nil {
-		return
+		return types.NewErrorWithStatusCode(errors.New("missing upstream stream"), types.ErrorCodeEmptyResponse, http.StatusBadGateway)
 	}
+	initialCount := info.ReceivedResponseCount
+	// Only the reader records a clean upstream end. A downstream disconnect
+	// can win StreamStatus.endOnce while the reader is still draining.
+	var upstreamFinished bool
 
 	// Finish the request keepalive before changing headers. The scanner owns
 	// subsequent ping and data writes through its shared write mutex.
@@ -429,6 +434,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 					return
 				}
 			} else {
+				upstreamFinished = true
 				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 				logger.LogDebug(c, "received [DONE], stopping scanner")
 				return
@@ -441,11 +447,11 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			return
 		}
 		if err := scanner.Err(); err != nil {
-			if err != io.EOF {
-				logger.LogError(c, common.LogText("scanner error: %s", err.Error()))
-				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, err)
-			}
+			logger.LogError(c, common.LogText("scanner error: %s", err.Error()))
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, err)
+			return
 		}
+		upstreamFinished = true
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
 	})
 
@@ -476,6 +482,13 @@ wait:
 	}
 
 	cleanup()
+	// An upstream may answer with HTTP 200 and a web page or just keepalives.
+	// No provider data reached this attempt, so there is no completion to finalize.
+	if upstreamFinished && info.ReceivedResponseCount == initialCount {
+		err := errors.New("upstream stream ended without data")
+		info.StreamStatus.RecordError(err.Error())
+		return types.NewErrorWithStatusCode(err, types.ErrorCodeEmptyResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+	}
 	// All stream goroutines have joined. Done from a successfully delivered
 	// protocol completion can now correct a cancellation that won while its
 	// callback was still running. Bare EOF and failed writes never qualify.
@@ -490,4 +503,5 @@ wait:
 	} else {
 		logger.LogError(c, common.LogText("stream ended: %s, received=%d", info.StreamStatus.Summary(), info.ReceivedResponseCount))
 	}
+	return nil
 }
